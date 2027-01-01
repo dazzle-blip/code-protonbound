@@ -22,8 +22,9 @@ against them. *Strengths* are only things ProtonBound does not do:
 
 **[`proton-mail-bridge-client`](https://github.com/googlarz/proton-mail-bridge-client)** — the most-starred
 Proton server we found (JavaScript, 129 tools, 114★).
-- *Strengths:* broad mail automation and an audit log, neither of which ProtonBound has. It can have your AI
-  application ask you before it sends or deletes; ProtonBound leaves that to the application.
+- *Strengths:* broad mail automation and an audit log, neither of which ProtonBound has. If you turn it
+  on, the server forces a manual approval: nothing is sent or deleted until you click yes. ProtonBound does not
+  force this. It relies on your AI application's own approval prompts.
 - *Same as ProtonBound:* it can be restricted to drafts only.
 - *Where it's weaker:* unless a mode is set, it **sends without approval**. It **copies your mail into a SQLite
   database on disk**: subjects, addresses and message previews, from Inbox and Sent by default, with no
@@ -40,8 +41,9 @@ tools, 39★).
   its first release in March 2026.
 
 **[`mailpouch`](https://github.com/chandshy/mailpouch)** — the configurable one (TypeScript, up to 86 tools, 21★).
-- *Strengths:* it can have your AI application ask you before a destructive action; ProtonBound leaves that to the
-  application.
+- *Strengths:* the server forces a manual approval before a destructive action, such as deleting: nothing happens
+  until you click yes. This needs an AI application that supports it; otherwise the agent can confirm for you.
+  ProtonBound does not force this. It relies on your AI application's own approval prompts.
 - *Same as ProtonBound:* it cannot send by default, and applications can be given separate permissions.
 - *Where it's weaker:* folder limits are optional, and an empty list means *no* limit (*scoping*); in ProtonBound
   an empty list is an error. It does not fence message text (*injection*). Its optional search index stores
@@ -50,6 +52,7 @@ tools, 39★).
 
 **[`proton-bridge-mcp`](https://github.com/miketigerblue/proton-bridge-mcp)** — closest in construction (Python,
 macOS only, 10 tools, 11★).
+- *Strengths:* None.
 - *Same as ProtonBound:* Python over Bridge, fenced message text and a pinned Bridge certificate.
 - *Where it's weaker:* it exposes the **full mailbox** (*scoping*). It can send, and the acknowledgement flag it
   asks for is supplied by the agent, so a hijacked agent can supply it too. Its pin trusts whatever certificate is
@@ -68,6 +71,7 @@ tools, 9★).
 
 **[`proton-mcp`](https://github.com/kingbin/proton-mcp)** — closest in spirit, by kingbin (TypeScript, macOS only, 4
 tools, 0★).
+- *Strengths:* None.
 - *Same as ProtonBound:* mandatory folder scoping, fenced text and certificate pinning.
 - *Where it's weaker:* it only reads. It cannot draft, organise or send. ProtonBound with `permission: readonly`
   does the same job on Windows, macOS and Linux. No quote folding found (*tokens*).
@@ -75,6 +79,7 @@ tools, 0★).
 ## Generic IMAP/SMTP (not built around Bridge)
 
 **[`mcp-email-server`](https://github.com/Wh1isper/mcp-email-server)** — the popular baseline (Python, 471★).
+- *Strengths:* None.
 - *Same as ProtonBound:* it can restrict who is emailed.
 - *Where it's weaker:* its limits cover recipients, not reading: there is **no folder-level scope** that we found
   (*scoping*). Deleting and organising are allowed unless you turn them off. It warns about untrusted content in
