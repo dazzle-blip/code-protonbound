@@ -20,7 +20,8 @@ prioritised over features.
 Issues that break one of the invariants in [`SECURITY_MODEL.md`](SECURITY_MODEL.md), for
 example:
 
-- a path that lets the server **send mail** or open an SMTP connection;
+- a path that lets the server **send mail** while `allow_smtp` is off or `smtp.py` is deleted, or
+  send to someone `send_to` doesn't allow;
 - a way to **read or act on mail outside the configured scope** (wrong folder, wrong address,
   starred-only bypass);
 - **prompt-injection** escalation — email content that causes the agent to act outside the
@@ -31,11 +32,11 @@ example:
 
 ## What is out of scope
 
-- A human deliberately approving and sending a draft ProtonBound prepared (it cannot send;
-  the human does, in Proton).
+- A human deliberately approving and sending a draft ProtonBound prepared.
 - Compromise of the host, the Proton Bridge process, or the OS keyring backend.
 - Capabilities of *other* tools in a multi-tool agent (ProtonBound does not control sibling
-  filesystem/shell tools; see the residual-risks section of the model).
+  filesystem/shell tools; see [what it does not protect
+  against](SECURITY_MODEL.md#what-it-does-not-protect-against)).
 - Denial of service from pointing scope at an enormous mailbox (bounded, not eliminated).
 
 ## Supported versions

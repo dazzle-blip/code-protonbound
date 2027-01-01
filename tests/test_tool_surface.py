@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from protonbound.config import (
@@ -165,9 +168,11 @@ def test_allowlist_still_intersects_hard_gates():
 def test_full_surface_matches_tool_catalog():
     """Drift guard: a maximally-enabled workspace registers exactly TOOL_GATES' tools."""
 
-    from protonbound.config import TOOL_GATES
+    from protonbound.config import TOOL_GATES, SaveAttachments
 
     ws = _workspace(Permission.read_write, allow_delete=True, allow_smtp=True)
+    ws.mail.save_attachments = SaveAttachments(folder=str(Path.home()))
+    ws.mail.tools = list(TOOL_GATES)
     assert _tool_names(ws) == set(TOOL_GATES)
 
 
@@ -434,3 +439,32 @@ def test_send_runtime_guard_raises_if_smtp_disabled():
         patched_server = build_server(ws)
         patched_tools = {t.name: t for t in asyncio.run(patched_server.list_tools())}
         assert "send_draft" not in patched_tools  # registration gate also fires
+
+
+def _descriptions(**kwargs) -> dict[str, str]:
+    server = build_server(_workspace(Permission.read_write, **kwargs))
+    return {t.name: t.description for t in asyncio.run(server.list_tools())}
+
+
+def test_local_file_option_is_described_only_when_enabled():
+    hidden, shown = _descriptions(), _descriptions(allow_local_attachments=True)
+    assert not [name for name, text in hidden.items() if '"path"' in text]
+    assert {n for n, text in shown.items() if '"path"' in text} == {"draft_reply", "save_draft"}
+    assert all('"from_message"' in hidden[name] for name in ("draft_reply", "save_draft"))
+
+
+def test_inspector_output_can_be_piped_on_windows(tmp_path):
+    """Piped output on Windows defaults to a legacy encoding that can't hold every character."""
+
+    (tmp_path / "w.yaml").write_text(
+        "name: t\ndescription: caf\u00e9 \u2192 \u65e5\u672c\naccount: {username: me@example.com}\n"
+        "mail:\n  permission: readonly\n  scope: {sources: [Folders/X]}\n", encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "protonbound", "--workspace", str(tmp_path / "w.yaml"),
+         "--inspect", "--raw", "info"],
+        capture_output=True, timeout=60,
+        env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONPATH": "src",
+             "PROTONBOUND_BRIDGE_PASSWORD": "x"},
+    )
+    assert "\u65e5\u672c" in result.stdout.decode("utf-8"), result.stderr.decode("utf-8", "replace")

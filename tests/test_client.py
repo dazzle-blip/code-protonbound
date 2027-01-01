@@ -545,14 +545,14 @@ def test_update_draft_moves_the_old_version_to_trash():
     assert result["previous_draft"] == "moved to trash"
 
 
-def test_update_draft_without_trash_target_removes_only_its_own_draft():
+def test_discarding_a_sent_draft_removes_only_that_draft():
     client, fake, draft = _reply_draft()
-    client._mail.write_targets.trash = None
+    other = client.save_draft("a@b.com", "other", "b")
     fake._mb["Drafts"].append({"uid": "7", "raw": _msg("<o@x>"), "flags": {"\\Deleted"}})
 
-    result = client.update_draft(draft["draft_id"], "a@b.com", "s", "v2")
+    client.discard_draft(draft["draft_id"])
 
-    assert result["previous_draft"] == "deleted"
+    assert client._ids.decode(other["draft_id"])[1] in [m["uid"] for m in fake._mb["Drafts"]]
     assert len(fake._mb["Drafts"]) == 2  # the unrelated flagged draft was not expunged
     assert any(m["uid"] == "7" for m in fake._mb["Drafts"])
 
@@ -1335,3 +1335,35 @@ def test_tune_socket_sets_nodelay_and_tolerates_none():
     import socket
 
     assert (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) in calls
+
+
+def test_reading_never_marks_mail_as_read():
+    """A plain BODY[] fetch, or a writable mailbox, would let a read clear the unread flag."""
+
+    class _Recorder(_FakeIMAP):
+        opened, fetched = [], []
+
+        def select(self, mailbox, readonly=False):
+            self.opened.append(readonly)
+            return super().select(mailbox, readonly)
+
+        def uid(self, command, *args):
+            if command.upper() == "FETCH":
+                self.fetched.append(str(args[1]))
+            return super().uid(command, *args)
+
+    fake = _Recorder({SRC: [
+        {"uid": "1", "raw": _msg_with_attachment("<m@x>"), "flags": set()},
+    ]})
+    client = _client(fake, sources=[SRC])
+
+    rows = client.digest(unread_only=True)
+    client.get_thread(rows[0]["thread_id"])
+    client.get_message(_mid(client, SRC, "1"))
+    client.search_mail("attachment", include_body=True)
+
+    assert fake.opened and all(fake.opened)
+    bodies = [item for item in fake.fetched if "BODY" in item or "RFC822" in item]
+    assert bodies
+    assert all("BODY.PEEK[" in item or "RFC822.SIZE" in item for item in bodies)
+    assert not any("BODY[" in item for item in bodies)

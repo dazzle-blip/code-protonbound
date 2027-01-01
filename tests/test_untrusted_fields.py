@@ -112,9 +112,10 @@ def test_reply_and_update_results_fence_odd_addresses():
 
 
 def test_send_result_fences_the_subject(monkeypatch):
+    from test_send_to import _mail, _server
+
     import protonbound.smtp as smtp
     from protonbound.server import build_server
-    from test_send_to import _mail, _server
 
     monkeypatch.setattr(smtp, "send_prepared_via_bridge", lambda **_kw: None)
     monkeypatch.setattr("protonbound.server._password_provider", lambda _a: lambda: "pw")

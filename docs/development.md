@@ -1,0 +1,84 @@
+# Development
+
+## Run the tests
+
+```bash
+git clone https://github.com/dazzle-blip/code-protonbound.git
+cd code-protonbound
+uv sync
+uv run pytest
+```
+
+They use a stand-in for Bridge, so you do not need a Proton account. GitHub runs them on Windows, macOS
+and Linux, along with a check for known vulnerabilities in dependencies.
+
+Before proposing a change, also run the formatting checks:
+
+```bash
+uvx pre-commit run --all-files
+```
+
+Please add a test that fails without your change. If you touch a protection described in the
+[security model](../SECURITY_MODEL.md), update that page too.
+
+## See what the AI sees
+
+`--inspect` runs the same tools as your AI app and prints the exact result, without involving an AI.
+It reads your real mail, so be careful what you share from it.
+
+```bash
+uv run protonbound --workspace ~/.protonbound/my-mail.yaml --inspect digest --limit 5
+uv run protonbound --workspace ~/.protonbound/my-mail.yaml --inspect search "invoice"
+uv run protonbound --workspace ~/.protonbound/my-mail.yaml --inspect --raw search "invoice"
+```
+
+`--raw` prints plain JSON for use in other programs.
+
+Ids work only within one session, so to open a conversation, start without a command:
+
+```text
+uv run protonbound --workspace ~/.protonbound/my-mail.yaml --inspect
+inspect> digest --all
+inspect> thread <thread_id>
+inspect> message <message_id>
+inspect> help
+inspect> quit
+```
+
+It covers the reading tools only.
+
+## Where things are
+
+| File in `src/protonbound/` | What it does |
+|---|---|
+| `__main__.py` | The command line |
+| `config.py` | Workspace settings and their checks |
+| `scope.py` | Decides whether a folder, email, sender or recipient is allowed |
+| `server.py` | The tools offered to the AI |
+| `mail.py` | Talks to Bridge: reading, searching and drafts |
+| `visible.py` | Removes hidden text |
+| `compose.py` | Turns draft text into formatted mail |
+| `saving.py` | Checks and saves attachments |
+| `smtp.py` | Sending. The only file that can, and safe to delete |
+| `inspector.py` | `--inspect` |
+| `setup_wizard.py` | `--setup`. Offers only the restricted starting point |
+| `check.py` | `--check` |
+
+## Design notes
+
+**No copy of your mail.** Bridge already keeps one on your computer. A second would add another thing to
+protect and keep up to date. ProtonBound reads from Bridge each time and keeps only ids and reply links
+in memory.
+
+**Emails become Markdown.** This drops code and layout the AI does not need, makes hidden text easier to
+remove, and uses fewer tokens.
+
+**Fixed jobs are done in code.** Adding signatures, removing repeated quotes, filling in reply headers and
+choosing the sender do not need an AI, so a malicious email cannot influence them through one.
+
+**Only one way to send.** `send_draft` takes a draft's id and nothing else, so what is sent is what was in
+Drafts.
+
+**Opening files is someone else's job.** ProtonBound checks that an attachment is the type it claims but
+never reads the document. Programs that open untrusted documents are often attacked, so that work stays
+out of the program holding your mail connection.

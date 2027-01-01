@@ -13,9 +13,11 @@ a hard error rather than a silently ignored typo.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -51,10 +53,11 @@ class AccountConfig(BaseModel):
     # rather than the primary account. If unset, falls back to `username`. Replies prefer
     # whichever workspace alias the original was addressed to (see ProtonMailClient).
     from_address: str | None = None
-    # Optional: pin Proton Bridge's TLS certificate by SHA-256 fingerprint (hex, colons
+    # Pin Proton Bridge's TLS certificate by SHA-256 fingerprint (hex, colons
     # optional). When set, the server refuses to connect — before sending credentials — if
     # Bridge presents a different cert, defeating local TLS interception. Capture it with
-    # `protonbound --show-cert --workspace <file>`.
+    # `protonbound --show-cert --workspace <file>`. Optional for a Bridge on this computer,
+    # required for one on another (see unpinned_remote_error).
     bridge_cert_sha256: str | None = None
 
     @field_validator("bridge_cert_sha256")
@@ -69,6 +72,33 @@ class AccountConfig(BaseModel):
                 "optional)"
             )
         return norm
+
+
+def is_this_computer(host: str) -> bool:
+    """True only for ``localhost`` or a literal loopback address; no name is ever looked up,
+    so anything unusual counts as another computer."""
+
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def unpinned_remote_error(host: str, pin: str | None) -> str | None:
+    """Why this Bridge must not be connected to, or None if it may be.
+
+    Bridge's certificate is self-signed, so over a network only a pin shows that the answer
+    came from Bridge and not from someone collecting its password.
+    """
+
+    if pin or is_this_computer(host):
+        return None
+    return (
+        f"Proton Bridge at {host!r} is on another computer, so its certificate must be pinned: "
+        "set account.bridge_cert_sha256 (see `protonbound --show-cert`). Nothing was sent to it."
+    )
 
 
 class ScopeConfig(BaseModel):
@@ -120,6 +150,7 @@ TOOL_GATES: dict[str, str] = {
     "get_thread": "read",
     "get_message": "read",
     "search_mail": "read",
+    "save_attachment": "save",
     "draft_reply": "write",
     "save_draft": "write",
     "update_draft": "write",
@@ -130,6 +161,31 @@ TOOL_GATES: dict[str, str] = {
     "delete_message": "delete",
     "send_draft": "send",
 }
+
+
+#: File types save_attachment can check, and so the only ones it can be allowed to save.
+SAVEABLE_TYPES = ("pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "txt", "csv")
+
+
+class SaveAttachments(BaseModel):
+    """Where, and for how long, save_attachment may put files on this computer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Files go in an "untrusted-attachments" folder inside this one.
+    folder: str
+    types: list[
+        Literal["pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "txt", "csv"]
+    ] = Field(default_factory=lambda: list(SAVEABLE_TYPES), min_length=1)
+    keep_hours: int = Field(default=24, gt=0)
+
+    @field_validator("folder")
+    @classmethod
+    def _folder_is_absolute(cls, value: str) -> str:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("save_attachments.folder must be a full path")
+        return str(path)
 
 
 class MailConfig(BaseModel):
@@ -144,6 +200,9 @@ class MailConfig(BaseModel):
     # a file already on in-scope mail is always allowed, but reading the local filesystem is
     # an extra surface the workspace owner must deliberately opt into.
     allow_local_attachments: bool = False
+    # Lets save_attachment copy attachments to a folder on this computer, for other tools to
+    # read. Unset => the tool can't be enabled and no mail content is ever written to disk.
+    save_attachments: SaveAttachments | None = None
     # Per-attachment size ceiling in megabytes (Proton's own message limit is ~25 MB total).
     max_attachment_mb: int = Field(default=25, gt=0)
     # Ceiling on all of one draft's attachments together.
@@ -162,6 +221,10 @@ class MailConfig(BaseModel):
     # "user@domain", "@domain" (that exact domain) or "@*.domain" (its subdomains). Unset =>
     # any recipient; an empty list => none. Drafting is never restricted by this.
     send_to: list[str] | None = None
+    # How new draft bodies are saved. Bridge keeps and sends one version only, so this decides
+    # what recipients get: "plain" text, or "formatted" (HTML). The model supplies plain text
+    # either way and can't choose. Editing other fields of a draft never converts its body.
+    draft_format: Literal["plain", "formatted"] = "plain"
     # Optional, workspace-defined plain-text signature. When set, the draft/send tools can
     # append it beneath the message (separated by the RFC 3676 "-- " delimiter). The text is
     # appended verbatim by code — the model never authors or edits it, it only passes a bool
@@ -249,9 +312,19 @@ class MailConfig(BaseModel):
                 raise ValueError(
                     f"tools allowlist includes {tool!r}, which needs 'permission: read-write'"
                 )
+            if tool == "update_draft" and not self.write_targets.trash:
+                # An edit replaces the draft, so without Trash the old version would be lost.
+                raise ValueError(
+                    "tools allowlist includes 'update_draft', which needs write_targets.trash "
+                    "so that replaced drafts can be recovered"
+                )
             if gate == "delete" and not self.allow_delete:
                 raise ValueError(
                     f"tools allowlist includes {tool!r}, which needs 'allow_delete: true'"
+                )
+            if gate == "save" and not self.save_attachments:
+                raise ValueError(
+                    f"tools allowlist includes {tool!r}, which needs 'save_attachments:' to be set"
                 )
             if gate == "send" and not self.allow_smtp:
                 raise ValueError(

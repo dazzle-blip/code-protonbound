@@ -1,245 +1,114 @@
 # ProtonBound
 
-A lightweight **MCP server** that gives an AI agent a **scoped, draft-first** view into
-your Proton Mail through **Proton Bridge**.
+**A deny-by-default, draft-first MCP server for Proton Mail.**
 
-The scope is enforced in code, not by prompting: the agent physically cannot read or
-touch mail outside the workspace you configure. By default **it can never send** —
-replies are saved as drafts for you to review and dispatch yourself.
+ProtonBound gives an AI agent a restricted view of a Proton Mail mailbox through
+[Proton Mail Bridge](https://proton.me/mail/bridge). The agent can reach only the folders, labels and
+tools you list. Everything else is refused in code, not discouraged by prompting.
 
-> **Works with any IMAP/SMTP provider** — Bridge just exposes Proton over local
-> IMAP/SMTP — but ProtonBound is **tailored to Proton + Proton Bridge** and its
-> defaults assume that setup.
+**It cannot send email by default.** The send tool does not exist and the sending code is never loaded.
+Delete one file, `src/protonbound/smtp.py`, and ProtonBound
+[contains no code that can send](docs/configuration.md#remove-sending-completely), whatever its
+settings say.
 
-**New here?** Jump to **[Getting started](GETTING_STARTED.md)** for install and setup.
+**[Getting started](GETTING_STARTED.md)** · [Security model](SECURITY_MODEL.md) ·
+[Settings](docs/configuration.md) · [Comparison](docs/comparison.md)
 
 ## Why this project
 
-**Proton's posture, carried into the AI layer.** Proton is built on privacy-by-default,
-end-to-end encryption, and minimal trust. An AI bridge into that mailbox should honour
-the same posture rather than quietly undo it — so ProtonBound holds no copy of your mail,
-keeps secrets out of the repo, and exposes the *minimum* surface a task needs.
+**An AI agent that reads your mail is an attack surface.** Every subject, sender name and message body
+is text an outsider chose. A malicious email can instruct the agent to misuse whatever tools it holds.
+This is indirect prompt injection, and no current model resists it reliably.
 
-**An agent reading your mail is an attack surface.** Every email body, subject, and
-sender string is text an outsider chose. An agent that reads your mail can be steered by
-a malicious message (*indirect prompt injection*) into misusing whatever tools it holds.
-ProtonBound's design goal is not "trust the model" but to **bound what a fully-hijacked
-agent can do** — so the worst case stays small and recoverable. In the default posture
-that worst case is *a draft you review*, never mail.
+ProtonBound does not trust the model. It assumes the agent will be hijacked and limits what a hijacked
+agent can do. In the default configuration it cannot send, cannot see beyond its scope, and cannot
+permanently delete received mail.
 
-## What it does
+**Proton's posture, carried into the AI layer.** Proton is built on encryption, privacy by default and
+minimal trust. Connecting an AI to that mailbox should not quietly undo it. ProtonBound keeps no copy
+of your mail, stores no password in its files, and exposes only what you configure.
 
-- ✅ **Read** mail within a configured scope — specific folders/labels, optionally only
-  starred, optionally only certain correspondents (including mail you were **BCC'd** on).
-- ✅ Work **thread-centric**: list and read whole conversations.
-- ✅ **Search** in-scope mail by subject/body/sender/recency/read-status.
-- ✅ **Draft** replies, new messages, and **update** drafts — all saved to your Drafts.
-- ✅ Optional **housekeeping**: mark read/unread, star, move/label within scope, optional delete.
-- ✅ Optional **outbound SMTP send** via Bridge — off by default; opt in per workspace
-  with `allow_smtp: true`. When off, `smtplib` is never imported and the send tool never
-  appears, so the agent is structurally blind to sending.
-- ✅ Optional **per-workspace signature**, appended by code (the model never writes it);
-  when sending is enabled the sender is **restricted to the workspace's in-scope address(es)**.
-- ✅ **Developer inspection CLI** (`--inspect`) — shows the exact JSON the LLM receives,
-  fencing tags and opaque tokens included, without routing mail through an AI.
-- ❌ No calendar, no contacts. **Mail only.**
-- ❌ **No local cache or database** — every call reads from Bridge live ([why](#design)).
+## Security posture
 
-## How it compares
+| Control | How it is enforced |
+|---|---|
+| **Scope** | Deny by default. Only listed folders and labels are readable, optionally narrowed to starred mail or named addresses. Checked on every operation |
+| **Tools** | Deny by default. An unlisted tool is not offered to the agent and cannot be called |
+| **Sending** | Off. Once enabled, the agent can send only a saved draft, and `send_to` can restrict the recipients |
+| **Isolation** | One workspace per process. An agent connected to one workspace cannot reach another's mail |
+| **Untrusted content** | Sender-written text is fenced as untrusted. Attempts to forge the fence are neutralised, and common hidden text is removed |
+| **Message ids** | Opaque and valid for one session. Guessed or altered ids are rejected before Bridge is contacted |
+| **Bridge identity** | Bridge's certificate can be pinned, and must be if Bridge is on another computer. A mismatch stops the connection before the password is sent |
+| **Attachments** | Contents are never returned to the agent. Saving to disk is off by default, restricted by type and checked |
+| **Data at rest** | No database, index or cache of your mail |
 
-Other email MCP servers exist, both Proton-specific and generic IMAP/SMTP. The
-Proton-specific ones are all **early and low-adoption** (single-digit-to-low-tens of
-GitHub stars; the most-starred "Proton" one is a non-functional scaffold); the tools
-people actually reach for are *generic* IMAP/SMTP servers — which work against Bridge
-too. The constant across all of them is that they optimise for **capability**, and a
-capability a hijacked agent holds *is* the blast radius an injected message can abuse.
+The [security model](SECURITY_MODEL.md) sets out the threat model, where each control is implemented,
+and [what ProtonBound does not protect against](SECURITY_MODEL.md#what-it-does-not-protect-against).
 
-ProtonBound instead competes on three axes the others mostly leave on the table — each
-entry below is rated against them:
+## Capabilities
 
-- **Scoping** — ProtonBound is deny-by-default (only the folders/addresses/starred mail
-  you list) and runs one scope per process. Most others expose the **full mailbox** in a
-  single multi-account process.
-- **Prompt-injection defence** — ProtonBound wraps every body in an
-  `<untrusted-email-content>` fence (and defangs attempts to forge that boundary) and
-  hands out opaque, session-scoped message ids. Most others pass raw body text straight
-  to the model.
-- **Token optimisation** — ProtonBound converts HTML to Markdown and folds/de-duplicates
-  quoted history, so far fewer tokens reach the model (cheaper, and a smaller surface for
-  content-borne tricks). Most others return raw HTML and full quoted chains.
+| Capability | Default |
+|---|---|
+| Read and search mail within scope, without marking it as read | Requires listing the tools |
+| Save and edit drafts for your review | Requires `read-write` |
+| Mark, star, move and label within scope | Requires `read-write` |
+| Move mail to Trash | Off |
+| Save attachments to disk | Off |
+| Attach files from your computer | Off |
+| Send a saved draft | Off, and removable |
+| Permanently delete received mail | Not implemented |
+| Contacts, calendar, Drive, Pass | Not implemented |
 
+## Data flow
 
-### Proton-specific
-
-**[`proton-bridge-mcp`](https://github.com/miketigerblue/proton-bridge-mcp)** — closest design peer (Python, Proton Bridge).
-- *Strengths:* same Python/Bridge approach; **automatic TLS cert pinning** (trust-on-
-  first-use — it records Bridge's cert the first time it connects and rejects changes
-  after); requires you to pass an explicit acknowledgement flag before it will delete or
-  move mail.
-- *Where it's weaker:* it sends over SMTP, with no draft-first with optional send step; it
-  exposes the **full mailbox** with no folder/address scoping or per-process isolation
-  (*scoping*); it does not fence untrusted bodies (*injection*); it returns HTML as-is
-  with no Markdown/quote trimming (*tokens*). Its first-use pinning also trusts whatever
-  cert is present on the first run — ProtonBound instead pins an explicit SHA-256 you
-  capture and verify yourself.
-
-**[`proton-mcp`](https://github.com/jorgenclaw/proton-mcp)** — the maximal Proton suite (Node, 36 tools, ~10★).
-- *Strengths:* broadest reach by far — Mail, **Pass, Drive, Calendar, VPN** in one
-  server.
-- *Where it's weaker:* that breadth is the blast radius. It can read your **Pass password
-  vault and TOTP** and sends directly; it has no folder/address scoping (*scoping*), no
-  body fencing (*injection*), and no Markdown/quote trimming (*tokens*) — so a hijacked
-  agent has far more to abuse. ProtonBound is mail-only with nothing to exfiltrate beyond
-  the local Bridge password.
-
-### Generic IMAP/SMTP (work with Bridge, not Proton-specific)
-
-**[`mcp-email-server`](https://github.com/ai-zerolab/mcp-email-server)** — the popular baseline (Python, ~267★).
-- *Strengths:* by far the most adopted; provider-agnostic; Python like ProtonBound; has
-  **recipient + sender allow-lists**.
-- *Where it's weaker:* it sends directly with no draft-first step; its allow-lists are
-  address-only — there is **no folder-level scope or per-process isolation** (*scoping*);
-  it does not fence untrusted bodies (*injection*); and it returns a flat message list
-  with no HTML→Markdown or quote de-duplication (*tokens*). No cert pinning.
-
-**[`mail-mcp`](https://github.com/tecnologicachile/mail-mcp)** — the most security-minded generic peer (Rust, ~40★).
-- *Strengths:* the only other server with real defensive features — it sanitises HTML
-  (ammonia) and **rejects tool-call wrapper syntax inside message bodies** (a genuine
-  *injection* mitigation), uses composite stable ids, and gates deletes behind a
-  confirmation flag; broad provider reach (IMAP/SMTP/EWS/Graph/OAuth2). This is the
-  *fairest* comparison — ProtonBound's wins over it are real design choices, not gaps
-  someone forgot to fill.
-- *Where it's weaker:* it still sends directly with no draft-first boundary; it has **no
-  deny-by-default folder/address scope or per-process isolation** (*scoping*); it
-  *sanitises* bodies but does not *fence* them as untrusted, and it returns attachment
-  content **inline by default** (*injection*); and it emits plain text plus ammonia-
-  sanitised HTML, with no Markdown conversion or quote de-duplication (*tokens*). No
-  explicit cert pinning. ProtonBound contains the agent rather than relying on
-  sanitisation alone.
-
-**[`email-mcp`](https://github.com/codefuturist/email-mcp)** — the feature-rich generic (Node/TS, ~65★).
-- *Strengths:* the most full-featured — ~47 tools including genuine **thread
-  reconstruction** (`get_thread`), a draft→send split, scheduling, templates, calendar
-  extraction, and an IMAP IDLE watcher.
-- *Where it's weaker:* capability over containment — direct send is available, and it has
-  **no folder/address scope or per-process isolation** (*scoping*), passes message bodies
-  straight to the model with no fence (*injection*), and does no HTML→Markdown or quote
-  trimming (*tokens*). No cert pinning. A large surface for a hijacked agent.
-
-**The common thread.** ProtonBound is the only one of these that is **draft-first by
-default with no send capability even loaded**, **deny-by-default scoped and per-process
-isolated**, **fences every body as untrusted**, and **trims HTML/quotes to cut tokens** —
-while pinning Bridge's exact certificate. The others are more capable; that capability is
-precisely what an injected instruction turns against you. See **[AI security](#ai-security)**.
-
-> **Note:** this comparison of other providers was compiled with **AI assistance** from
-> their public repositories and documentation (as of June 2026). Other projects move
-> fast and details may be out of date or incomplete — verify against each project's own
-> source before relying on these claims.
-
-## Design
-
-ProtonBound's choices follow from two reasons that aren't always obvious — Proton Bridge
-already does some of the work, and every token handed to the model is a liability.
-
-**No local cache — because Bridge already has one.** ProtonBound keeps no SQLite store,
-no on-disk index, no mirror of your messages. Every tool call reads from Bridge live over
-IMAP (a short-lived in-memory connection plus a session-only id whitelist, both discarded
-when the process exits). **Proton Bridge already maintains the local cache**; a second
-copy would buy nothing and create a *new copy of your mail at rest* to secure, sync, and
-leak. Kill the process and no message data is left behind it. If you need caching, it
-belongs in Bridge.
-
-**HTML → Markdown — for security and token economy.** Message bodies are converted to
-Markdown rather than passed as raw HTML, after removing common kinds of hidden text. That strips active/structural HTML the model
-doesn't need and **cuts the token count** sent to the LLM — cheaper, and a smaller
-surface for content-borne tricks.
-
-**Tuned for Proton Bridge's loopback.** Because the transport is always localhost, the
-IMAP client is tuned for it: `TCP_NODELAY` and a larger `SO_RCVBUF`, a persistent
-connection reused with a NOOP probe only after idle, and header-only fetches for
-listings. Fast where it counts without holding mail at rest.
-
-**Deterministic work stays out of the model.** Anything that doesn't need an LLM is done
-in code, so it can't be steered:
-
-- **Signatures** are appended verbatim by code under the RFC 3676 `-- ` delimiter — the
-  model only chooses *whether* to include one, never authors it.
-- **Thread folding + quote de-duplication** collapse repeated quoted history into a short marker (edited
-  quotes preserved) before the model ever sees the thread.
-- **Attachments are forwarded, not read through the AI** — an in-scope file can be
-  re-attached to a draft by reference, without its bytes ever passing into or out of the
-  model. Reading attachment *content* into the LLM is a separate, size-capped opt-in.
-
-## AI security
-
-ProtonBound treats the LLM/MCP client as **untrusted** (it may be hijacked by injected
-content) and email content as **untrusted passive data**. The controls below are enforced
-in code, not by prompting. This is an overview — the full threat model and the eleven
-invariants it enforces live in **[`SECURITY_MODEL.md`](SECURITY_MODEL.md)**.
-
-### Scoping — bound what the agent can reach
-
-- **Deny-by-default scope.** A message is in scope only if it lives in an allowed source
-  mailbox **and** (if set) matches the address allow-list **and** (if `require_starred`)
-  is starred. Every id-addressed operation re-checks scope before touching IMAP.
-- **One workspace per process.** A `career` agent cannot reach `comedy` mail — isolation
-  is structural, not policy.
-- **Deny-first tool surface.** The exposed tools are exactly the workspace's `tools:`
-  list and nothing implicit; the list can only *narrow* what a tier/flag already permits.
-- **Draft-first, send opt-in.** With the default `allow_smtp: false` no send tool is
-  registered and `smtplib` is never imported. When enabled, the sole send tool takes
-  **only an opaque `draft_id`** (no recipient/body to divert) and the sender is bound to
-  the workspace's own in-scope address(es).
-
-### Malicious content — assume every message is hostile
-
-- **Bodies, subjects and attachment names are fenced** in an explicit `<untrusted-email-content>` boundary, and the
-  boundary is defanged if the message tries to forge it.
-- **Message and thread ids are opaque, integrity-checked, and session-whitelisted** — guessing or
-  replaying an id is rejected before any IMAP call.
-- **Protocol injection is blocked** — model/config strings that reach IMAP are escaped
-  and reject CR/LF, so `x\r\nA1 DELETE INBOX` is refused, not executed.
-- **Nothing to exfiltrate** — no Pass/Drive integration; the only secret is the local
-  Bridge password, which never leaves the machine and can't unlock your Proton account.
-
-### Defense in depth, and the honest disclaimer
-
-These controls shrink the blast radius; they do **not** make it zero. A sufficiently
-capable agent may still be talked into misusing whatever tools it legitimately holds, and
-prompt-level mitigations (e.g. "ask the human before sending") are not code-enforced. Run
-`allow_smtp` only where supervised sending is intended, and review drafts before you send
-them.
-
-For an extra, OS-level layer you can **run ProtonBound as a dedicated low-privilege user**
-— a separate account that has no read access to your home directory, so even a fully
-hijacked process can't roam your files. You can go further and grant the package
-*execute* but not broad *read* over the rest of the system. Treat this as a *calculated
-risk reducer, not a guarantee*: it is unproven hardening, the exact permission semantics
-(notably "execute without read") **vary by platform**, and a Python package must be
-readable to be imported in the first place — so test any such setup before relying on it.
-
-## Getting started
-
-**Prerequisites:** Proton Bridge running and signed in, plus Python 3.11.5+ and
-[uv](https://docs.astral.sh/uv/).
-
-```bash
-git clone <this-repo> code-protonbound
-cd code-protonbound
-uv sync
-uv run pytest      # scope logic is pure — no Bridge needed
+```text
+AI application  <-->  ProtonBound  <-->  Proton Mail Bridge  <-->  Proton Mail
+      |              (your computer)      (your computer)
+      v
+AI provider: receives all mail the agent reads
 ```
 
-Then follow **[GETTING_STARTED.md](GETTING_STARTED.md)** to configure a workspace, store
-the Bridge password, optionally pin Bridge's TLS cert, enable sending, and register the
-server with your MCP client.
+ProtonBound opens no network port. However, Bridge decrypts your mail locally, and **whatever the agent
+reads is passed to your AI application's provider**, outside Proton's encryption. Set the scope
+accordingly.
+
+## Requirements
+
+- A paid Proton plan that includes Proton Mail Bridge, installed and signed in
+- Git and [uv](https://docs.astral.sh/uv/), or Python 3.11.5 or newer with pip
+- An AI application that supports local MCP servers, such as Claude Desktop, Claude Code, Cursor or
+  VS Code
+
+## Installation
+
+```bash
+uv tool install git+https://github.com/dazzle-blip/code-protonbound
+protonbound --setup
+```
+
+Setup lists your folders, pins Bridge's certificate and writes a restricted configuration. It never enables
+sending. Full instructions: **[Getting started](GETTING_STARTED.md)**.
 
 ## Documentation
 
-- **[GETTING_STARTED.md](GETTING_STARTED.md)** — install, configure, secrets, TLS
-  pinning, sending, MCP-client registration, the inspection CLI.
-- **[SECURITY_MODEL.md](SECURITY_MODEL.md)** — threat model and the enforced invariants.
-- **[SECURITY.md](SECURITY.md)** — how to report a vulnerability.
-- **[workspaces/example-clients.yaml](workspaces/example-clients.yaml)** — a fully
-  commented example workspace.
+| Page | Contents |
+|---|---|
+| [Getting started](GETTING_STARTED.md) | Installation, first workspace and verification |
+| [AI applications](docs/clients.md) | Claude Desktop, Claude Code, Cursor and VS Code |
+| [Settings](docs/configuration.md) | Scope, tools, sending, certificates, attachments and limits |
+| [Tools](docs/tools.md) | Every tool and the permission it requires |
+| [Troubleshooting](docs/troubleshooting.md) | Error messages and their causes |
+| [Security model](SECURITY_MODEL.md) | Threat model, enforced controls and limits |
+| [Reporting a vulnerability](SECURITY.md) | Private disclosure |
+| [Comparison](docs/comparison.md) | ProtonBound against other email MCP servers |
+| [Development](docs/development.md) | Tests, inspection and design decisions |
+| [Changelog](CHANGELOG.md) | Changes by version |
+
+## Status
+
+Version 0.2. No licence has been chosen yet.
+
+ProtonBound is an independent project, not affiliated with or endorsed by Proton AG. "Proton" and
+"Proton Mail" are trademarks of their owner. Proton's [terms](https://proton.me/legal/terms) (section
+2.10) restrict automated access that does not resemble normal use. ProtonBound contacts Bridge only when
+the agent calls a tool; do not leave an agent polling your mailbox.

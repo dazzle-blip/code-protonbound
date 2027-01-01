@@ -5,4 +5,4 @@ within a deterministically enforced scope and write drafts. Scope enforcement li
 ``protonbound.scope`` (a pure, no-I/O module) and is applied to every tool call.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

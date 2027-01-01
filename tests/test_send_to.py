@@ -31,7 +31,7 @@ def _mail(send_to=_UNSET) -> MailConfig:
     return MailConfig(
         permission=Permission.read_write,
         scope=ScopeConfig(sources=[SRC]),
-        write_targets=WriteTargets(drafts="Drafts"),
+        write_targets=WriteTargets(drafts="Drafts", trash="Trash"),
         allow_smtp=True,
         tools=["get_workspace_info", "save_draft", "send_draft"],
         **extra,

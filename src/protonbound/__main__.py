@@ -12,7 +12,7 @@ import getpass
 import os
 import sys
 
-from .config import load_workspace
+from .config import is_this_computer, load_workspace, unpinned_remote_error
 from .server import KEYRING_SERVICE, build_server
 
 
@@ -58,6 +58,11 @@ def _show_cert(workspace) -> int:
     print(f"Bridge TLS cert SHA-256: {fingerprint}")
     print('Pin it by adding under "account:" in the workspace file:')
     print(f'  bridge_cert_sha256: "{fingerprint}"')
+    if not is_this_computer(workspace.meta.account.imap_host):
+        print(
+            "This came over the network, so check it before pinning: run --show-cert "
+            "on the computer running Bridge and compare the two."
+        )
     return 0
 
 
@@ -68,8 +73,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--workspace",
-        default=os.environ.get("PROTONBOUND_WORKSPACE"),
         help="Path to the workspace YAML file (or set PROTONBOUND_WORKSPACE).",
+    )
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="Create a workspace file by answering a few questions, then exit.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Test this workspace against Bridge, list Bridge's folders, then exit.",
     )
     parser.add_argument(
         "--set-password",
@@ -95,8 +109,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.setup:
+        from .setup_wizard import run_setup
+        return run_setup(args.workspace)
+
+    args.workspace = args.workspace or os.environ.get("PROTONBOUND_WORKSPACE")
     if not args.workspace:
-        parser.error("a workspace is required (--workspace or PROTONBOUND_WORKSPACE)")
+        parser.error("a workspace is required (--workspace or PROTONBOUND_WORKSPACE). "
+                     "To create one, run: protonbound --setup")
+
+    if args.check:
+        from .check import run_check
+        return run_check(args.workspace)
 
     try:
         workspace = load_workspace(args.workspace)
@@ -113,6 +137,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.inspect is not None:
         from .inspector import run_inspect
         return run_inspect(workspace, list(args.inspect))
+
+    account = workspace.meta.account
+    hosts = [account.imap_host] + ([account.smtp_host] if workspace.mail.allow_smtp else [])
+    for host in hosts:
+        if problem := unpinned_remote_error(host, account.bridge_cert_sha256):
+            print(f"protonbound: {problem}", file=sys.stderr)
+            return 2
 
     server = build_server(workspace)
     server.run()  # stdio transport by default

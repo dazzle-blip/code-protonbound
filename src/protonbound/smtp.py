@@ -13,6 +13,8 @@ import hashlib
 import re
 import smtplib
 
+from .config import unpinned_remote_error
+
 
 class SmtpError(Exception):
     """Raised when an outbound send cannot proceed safely (e.g. cert-pin mismatch)."""
@@ -31,7 +33,7 @@ def _verify_pinned_cert(conn: smtplib.SMTP, expected: str | None) -> None:
     verification, so a local process could MITM the loopback — and here that loopback
     carries the Bridge *password*. When ``account.bridge_cert_sha256`` is configured we
     compare the presented cert's SHA-256 to it and fail closed BEFORE login. No-op when
-    unset (mirrors the IMAP path in ``mail.py``). Capture the value with
+    unset, which ``_deliver`` allows only for a Bridge on this computer. Capture the value with
     ``protonbound --show-cert``; the same fingerprint pins both IMAP and SMTP.
     """
 
@@ -67,6 +69,8 @@ def _deliver(
     are transmitted — if it does not match.
     """
 
+    if problem := unpinned_remote_error(smtp_host, bridge_cert_sha256):
+        raise SmtpError(problem)
     with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as conn:
         conn.ehlo()
         conn.starttls()

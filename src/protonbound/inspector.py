@@ -136,8 +136,12 @@ def _cmd_info(workspace: Workspace, _rest: list[str], *, raw: bool) -> None:
         },
         "delete_enabled": mail.allow_delete,
         "local_attachments_enabled": mail.allow_local_attachments,
+        "save_attachments": (
+            mail.save_attachments.model_dump() if mail.save_attachments else False
+        ),
         "max_attachment_mb": mail.max_attachment_mb,
         "limits": mail.size_limits,
+        "draft_format": mail.draft_format,
         "bridge_cert_pinned": bool(workspace.meta.account.bridge_cert_sha256),
         "tools_allowlist": mail.tools,
     }
@@ -338,6 +342,12 @@ def run_inspect(workspace: Workspace, args: list[str]) -> int:
     ``args`` is everything after ``--inspect`` on the command line.
     Empty list → interactive REPL; non-empty → one-shot command.
     """
+
+    # When piped on Windows, output defaults to a legacy encoding that can't hold every
+    # character an email may contain.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
     raw = "--raw" in args
     if raw:

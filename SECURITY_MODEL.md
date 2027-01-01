@@ -1,8 +1,21 @@
-# ProtonBound Security Model
+# Security model
 
-An auditable map of **what ProtonBound guarantees, how, and what it does not**. It exists
-because the server hands an LLM access to a real mailbox, and email is attacker-controlled
-input.
+What ProtonBound protects against, where each protection is in the code, and **what it cannot do**. For
+a short version, see [Why this project](README.md#why-this-project)
+
+## In brief
+
+ProtonBound assumes that a malicious email will one day fool the AI, and limits what happens next. With
+the default settings, a fooled AI:
+
+- **can** read mail in the folders you allowed (and everything it reads goes to your AI provider)
+- **can** write misleading drafts, and mark, move or label mail in those folders, if you gave it those
+  tools
+- **cannot** send email, see other folders, permanently delete received mail, or read files on your
+  computer through ProtonBound
+
+If the same AI has other tools, such as a web browser, it can misuse those too. ProtonBound cannot stop
+that.
 
 ## Threat model
 
@@ -36,8 +49,8 @@ launch-time opt-in the agent cannot reach over MCP (`allow_smtp: true`), which i
 condition under which the send tool (`send_draft`) is registered and `smtp.py` — the sole module
 that touches `smtplib` — is lazily imported. Even then a runtime `PermissionError` guard is the
 first line of the send function, so the boundary holds even if a future refactor broke the
-registration gate. When enabled, the SMTP transport pins Bridge's TLS cert after STARTTLS and
-fails closed before credentials are sent (see #9).
+registration gate. When a certificate is pinned, the SMTP transport checks it after
+STARTTLS and fails closed before credentials are sent (see #9).
 
 The single send tool is `send_draft`, which takes **only an opaque `draft_id`**: it sends the
 referenced draft's stored content and removes it from Drafts on success. The only header changes
@@ -81,7 +94,7 @@ tools are registered — nothing implicit, not even `get_workspace_info` unless 
 defaults to an empty list, so a workspace that names no tools exposes none (the safe default). The
 list can only *narrow* — a tool may be named only if its prerequisite capability is already enabled
 (write tools need `read-write`, `delete_message` needs `allow_delete`, `send_draft` needs
-`allow_smtp`), so the exposed surface is always `(tier/flag-permitted) ∩ (tools list)` and the list
+`allow_smtp`, `save_attachment` needs `save_attachments`), so the exposed surface is always `(tier/flag-permitted) ∩ (tools list)` and the list
 can never grant a capability or bypass a gate. An unknown or unsatisfiable name fails validation at
 load time. The canonical tool↔prerequisite catalog (`config.TOOL_GATES`) drives both validation and
 registration, and a test asserts it matches the tools `build_server` actually registers.
@@ -96,7 +109,7 @@ the index is in range, and the CRC matches — so sequential-id guessing or a ta
 rejected before any IMAP call, and a stale id from a changed mailbox set fails loudly instead
 of resolving to the wrong box. In addition, a **session whitelist** records only the ids
 actually handed back by a list/thread/search pass, and every by-id tool rejects an id that
-isn't on it — so an id must be *obtained*, not guessed or reused across sessions. That includes
+is not on it — so an id must be *obtained*, not guessed or reused across sessions. That includes
 the `from_message` id used to re-attach a file. Thread ids are a per-session keyed digest of the
 thread's root Message-ID, so the sender-chosen Message-ID itself never reaches the model.
 *Where:* `src/protonbound/mail.py` (`_MailboxIndex.encode`/`decode`, `_issue`/`_require_issued`).
@@ -110,6 +123,8 @@ email content*.
 Subjects and attachment names carry the same tag (on one line, length-bounded), as does any
 address unusual enough to hold prose; ordinary addresses stay bare. Dates are re-rendered from
 their parsed value, and malformed attachment types are replaced, so neither can carry free text.
+Attachment contents, including those of an attached email, are never returned as the body, so a
+sender cannot use one to replace the message the user sees (`mail.py`, `_body_parts`).
 When `get_thread` folds a conversation it omits only quoted history, and marks where. Thread
 headers are forgeable, so text a sender wrote themselves is never dropped for matching an earlier
 message: a spoofed email cannot erase words from a genuine one.
@@ -138,7 +153,7 @@ line break in a received subject cannot add a hidden `Bcc` to a reply.
 
 ### 7. Reads never mutate mailbox state
 Every fetch uses IMAP `BODY.PEEK[...]`, so reading does not clear the unread flag.
-*Where:* `src/protonbound/mail.py` (`_fetch_message`, `_fetch_headers`).
+*Where:* `src/protonbound/mail.py` (`_fetch_message`, `_fetch_headers`); `tests/test_client.py::test_reading_never_marks_mail_as_read`.
 
 ### 8. No local-filesystem or shell surface
 The MCP schema exposes mail tools only — no `exec`/`eval`, shell, or directory-navigation
@@ -146,17 +161,38 @@ tools. Outgoing attachments default to **re-attaching files already on in-scope 
 reading an arbitrary **local file** is an explicit opt-in (`allow_local_attachments`) with a
 size cap (`max_attachment_mb`). All of a draft's attachments together are capped too
 (`max_total_attachment_mb`).
-*Where:* `src/protonbound/server.py` tool list; `mail.py` (`_resolve_attachment`).
+
+Writing to disk is a second opt-in. With `save_attachments` set, `save_attachment` copies one
+attachment of an in-scope message into `<folder>/untrusted-attachments`:
+
+- The model supplies only a message id and an index. The folder and allowed types are
+  launch-time config, and the saved name is rebuilt from letters and digits with an
+  `UNTRUSTED-` prefix, so no name can leave the folder, and nothing is overwritten.
+- Only `pdf`, `docx`, `xlsx`, `pptx`, `odt`, `ods`, `odp`, `txt` and `csv` can ever be allowed,
+  and the contents must match: a PDF header and end marker; an intact Microsoft Office or
+  OpenDocument archive that declares that exact type, with no macros, ActiveX, encryption or
+  excessive unpacked size; or text without binary data.
+- At most 50 files are kept, each for `keep_hours` (default 24).
+
+This is **not a malware scan**, and links, embedded objects and PDF scripts are not looked for.
+ProtonBound never parses the document itself, so the risk of opening it moves to the program
+that does. The saved file also leaves ProtonBound's scope and fence: any program or agent session
+with access to the folder can read it, and only its name and the tool's notice say it is untrusted.
+*Where:* `src/protonbound/server.py` tool list; `mail.py` (`_resolve_attachment`); `saving.py`.
 
 ### 9. Secrets stay out of the repo, and the Bridge channel can be cert-pinned
 The Bridge password is read from the **OS keyring** (preferred) or the
 `PROTONBOUND_BRIDGE_PASSWORD` env var — never from a committed file. Both transports use
-STARTTLS over the loopback; when `account.bridge_cert_sha256` is set, the presented cert is
+STARTTLS; when `account.bridge_cert_sha256` is set, the presented cert is
 pinned and the connection **fails closed before credentials are sent** on mismatch — on the
 IMAP read path and, when `allow_smtp` is enabled, on the SMTP send path too. This defeats a
 local TLS-interception proxy on the loopback. The fingerprint is captured with
 `protonbound --show-cert`.
-*Where:* `src/protonbound/server.py` (`_password_provider`); `__main__.py` (`--set-password`); `mail.py` (`_verify_pinned_cert`, IMAP); `smtp.py` (`_verify_pinned_cert`, SMTP).
+
+A pin is optional while Bridge is on this computer (`localhost` or a literal loopback address)
+and **required for any other host**: without one the server will not start, and neither transport
+opens a connection. Host names are never looked up to decide this.
+*Where:* `config.py` (`unpinned_remote_error`); `src/protonbound/server.py` (`_password_provider`); `__main__.py` (`--set-password`); `mail.py` (`_verify_pinned_cert`, IMAP); `smtp.py` (`_verify_pinned_cert`, SMTP).
 
 ### 10. One workspace per process
 Each server instance binds exactly one workspace, so the "career" agent cannot reach "comedy"
@@ -169,14 +205,31 @@ message. Reads go to Proton Bridge live; the only state is an in-memory IMAP con
 session-scoped id whitelist plus reply headers for drafted replies, all discarded when the process exits. Bridge already maintains
 the local cache, so ProtonBound adds no second copy of your mail at rest to secure or leak —
 kill the process and no message data is left behind it. (Signatures are config text, not mail.)
-*Where:* `src/protonbound/mail.py` (lazy connection, no file writes; `_issued_ids` is in-memory only).
 
-## Residual risks (non-goals)
+The one exception is opt-in: files saved by `save_attachment` (#8) stay until `keep_hours` has
+passed **and** ProtonBound is next started or used. Deleting the folder removes them at once.
+*Where:* `src/protonbound/mail.py` (lazy connection; `_issued_ids` is in-memory only);
+`saving.py` (the only file writes, and only when `save_attachments` is set).
+
+### 12. Draft edits are recoverable, and redirected replies are reported
+`update_draft` saves a replacement and moves the original to Trash; it never deletes it, and will not
+run without a Trash folder. Just before the move it reads the original again. If that has changed or
+gone, the user's version stays, the replacement goes to Trash and the edit fails. IMAP has no
+lock, and a change made in Proton is invisible until Bridge has it, so a small gap remains.
+
+`Reply-To` is chosen by the sender. It has to be honoured, since aliases and mailing lists rely on it,
+but `draft_reply` returns a `recipient_warning` with every address used when they differ from `From`.
+To, Cc and Bcc values from the model must read entirely as email addresses, or nothing is saved.
+*Where:* `src/protonbound/mail.py` (`_retire_draft`, `_redirect_warning`, `_check_recipients`); `config.py` (`_validate_tool_allowlist`); `tests/test_draft_safety.py`.
+
+## What it does not protect against
 
 ProtonBound deliberately does **not** defend against these:
 
+- **Your AI provider seeing your mail.** Whatever the assistant reads goes to the service behind your
+  AI app, and Proton's encryption no longer covers it there. Limit `scope.sources` accordingly.
 - **A human acting on a malicious draft.** In the default no-send posture the agent can only
-  draft; if the human reviews a poisoned draft and clicks Send in Proton, that's outside the
+  draft; if the human reviews a poisoned draft and clicks Send in Proton, that is outside the
   boundary. The fence (#5) and the draft-disclosure of recipients/attachments exist to make
   that review meaningful.
 - **A human approving a malicious send.** When `allow_smtp: true`, the send tool's description
@@ -189,13 +242,17 @@ ProtonBound deliberately does **not** defend against these:
   ProtonBound contributes no send capability, so it only becomes an *autonomous* exfiltration
   path if a sibling tool can send; with `allow_smtp: true` ProtonBound itself is that path,
   gated only by the human-confirmation prompt.
+- **Local files, if you allow them.** With `allow_local_attachments: true` the model can name any file
+  your account can read, and that file ends up in a draft. There is no folder limit.
 - **Host / Bridge / keyring compromise.** A compromised machine or Bridge process is game over;
   ProtonBound trusts them.
 - **Availability under huge scope.** `_MAX_SCAN_PER_SOURCE` bounds work, which can drop the
   oldest mail from a giant folder — a confidentiality-preserving cap, not an availability
   guarantee.
 
-## Configuration that changes the posture
+## Settings that change the protections
+
+[Settings](docs/configuration.md) explains each one.
 
 | Setting | Effect when enabled |
 |---|---|
@@ -204,9 +261,16 @@ ProtonBound deliberately does **not** defend against these:
 | `send_to` | with `allow_smtp`, `send_draft` refuses unless every To/Cc/Bcc address matches this list (addresses, `@domain`, `@*.domain`); unset allows any recipient |
 | `allow_delete` | adds `delete_message` (move to Trash) |
 | `allow_local_attachments` | lets drafts read arbitrary local files (size-capped) |
+| `save_attachments` | allows `save_attachment`, which writes checked attachments to one folder on this computer |
 | `max_body_chars`, `max_thread_chars`, `max_results` | bound how much mail one tool call shows the model (defaults 20,000 / 60,000 / 50) |
 | `require_starred` | narrows scope to starred messages only |
 | `scope.addresses` | narrows read scope to mail involving those addresses (incl. BCC); with `allow_smtp`, also restricts the send-from identity to those addresses |
 | `signature` | code appends this fixed text below drafts/sends when the tool's `append_signature` flag is set; the model never authors it |
 
 Defaults are the conservative choice in every case.
+
+## Extra hardening
+
+You can run ProtonBound under a separate, low-privilege account on your computer that cannot read your
+own files. We have not tested this, and the details differ between systems, so check that it does what
+you expect before relying on it.
