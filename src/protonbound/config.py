@@ -25,6 +25,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 #: name must be a conservative slug: start alphanumeric, then alphanumerics / ``-`` / ``_``.
 _SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
+#: A ``send_to`` entry: ``user@domain``, ``@domain`` or ``@*.domain`` (subdomains only).
+_SEND_TO_RE = re.compile(
+    r"(?:[^\s@<>()\[\]\\,:;\"*]+@|@(?:\*\.)?)[a-z0-9-]+(?:\.[a-z0-9-]+)*"
+)
+
 
 class Permission(str, Enum):
     """Mail permission tiers. Sending is a separate opt-in (allow_smtp on MailConfig)."""
@@ -146,6 +151,10 @@ class MailConfig(BaseModel):
     # any send capability. Set True only in workspaces where human-supervised sending is
     # intentional and accepted.
     allow_smtp: bool = False
+    # Optional allow-list of who send_draft may deliver to (every To/Cc/Bcc address must match):
+    # "user@domain", "@domain" (that exact domain) or "@*.domain" (its subdomains). Unset =>
+    # any recipient; an empty list => none. Drafting is never restricted by this.
+    send_to: list[str] | None = None
     # Optional, workspace-defined plain-text signature. When set, the draft/send tools can
     # append it beneath the message (separated by the RFC 3676 "-- " delimiter). The text is
     # appended verbatim by code — the model never authors or edits it, it only passes a bool
@@ -164,6 +173,29 @@ class MailConfig(BaseModel):
     # TOOL_GATES): the list *narrows* what the permission tier + allow_* flags permit, it never
     # grants a capability. So the live surface is always (tier/flag-permitted) ∩ (this list).
     tools: list[str] = Field(default_factory=list)
+
+    @field_validator("send_to", mode="before")
+    @classmethod
+    def _send_to_not_blank(cls, value: object) -> object:
+        # Runs only when the key is present. A bare `send_to:` (every entry commented out) is
+        # null in YAML; treating that as "unset" would silently open sending to anyone.
+        if value is None:
+            raise ValueError(
+                "send_to is present but blank; use [] to block all sends, or remove the key "
+                "to allow any recipient"
+            )
+        return value
+
+    @field_validator("send_to")
+    @classmethod
+    def _normalize_send_to(cls, value: list[str]) -> list[str]:
+        entries = [entry.strip().lower() for entry in value]
+        for entry in entries:
+            if not _SEND_TO_RE.fullmatch(entry):
+                raise ValueError(
+                    f"send_to entry {entry!r} must be 'user@domain', '@domain' or '@*.domain'"
+                )
+        return entries
 
     @model_validator(mode="after")
     def _require_targets(self) -> MailConfig:

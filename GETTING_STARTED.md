@@ -208,7 +208,7 @@ second stage of a two-step, draft-first flow:
 
 1. Compose with `save_draft` / `draft_reply` / `update_draft`. The message lands in
    **Drafts**, where the user can review it in their normal Proton client.
-2. Call `send_draft(draft_id)` to send **exactly that draft**, byte-for-byte. There is
+2. Call `send_draft(draft_id)` to send **exactly that draft**. There is
    no `to`/`body` parameter to divert, so what goes out is what was reviewed. On success
    the draft is removed from Drafts (Proton stores the Sent copy server-side).
 
@@ -218,6 +218,11 @@ a draft that already exists and is visible for review. The tool description also
 instructs the agent to obtain explicit user confirmation before calling it. `Bcc`
 recipients saved on the draft are honoured (they receive the mail) but the `Bcc` header
 is stripped from the transmitted message, as normal for a sent email.
+
+**Replies and conversations.** Proton Bridge discards the headers that link a reply to the
+original message when it saves a draft. `send_draft` restores them for replies drafted since
+the server started. If you send a drafted reply from Proton Mail yourself, it may appear as a
+separate conversation; to avoid that, press Reply in Proton Mail and paste the drafted text.
 
 **Two independent guards prevent a hijacked agent from sending without `allow_smtp: true`:**
 
@@ -238,6 +243,28 @@ to load otherwise) and **re-checked at the moment of each send**. So a `career` 
 cannot send from a `comedy` alias even if hijacked, and the model has no parameter to
 override the sender. With no `scope.addresses` configured there is nothing to bind
 against, so the single configured identity is used unrestricted.
+
+### Restricting recipients
+
+Anyone holding both `save_draft` and `send_draft` can address mail to whoever they like, so
+consider limiting who a send-enabled workspace may deliver to with `send_to`:
+
+```yaml
+mail:
+  allow_smtp: true
+  send_to:
+    - promoter@example.com     # one address
+    - "@example.org"           # anyone at that exact domain
+    - "@*.example.net"         # any subdomain, but not example.net itself
+```
+
+Every To, Cc and Bcc address must match. If one doesn't, nothing is sent and the draft stays
+in Drafts for you to send from Proton. Drafting is not restricted. Omit `send_to` to allow any
+recipient; `send_to: []` blocks all sends. Matching ignores case but is otherwise exact, so
+`name+tag@example.com` needs its own entry. Restart the server after changing it.
+
+Only list domains controlled by one organisation: at a shared domain such as `gmail.com`, an
+attacker can have an address too. Quote entries that start with `@`, as YAML requires.
 
 ### Hard kill-switch: delete the send module
 

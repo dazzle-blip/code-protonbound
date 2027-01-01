@@ -40,7 +40,9 @@ registration gate. When enabled, the SMTP transport pins Bridge's TLS cert after
 fails closed before credentials are sent (see #9).
 
 The single send tool is `send_draft`, which takes **only an opaque `draft_id`**: it sends the
-referenced draft's stored bytes verbatim and removes it from Drafts on success. There is
+referenced draft's stored content and removes it from Drafts on success. The only header changes
+are stripping `Bcc` and, for a reply drafted this session, restoring the reply headers Bridge drops
+(held in memory only; Bridge-internal ids planted by a sender are discarded). There is
 deliberately **no content-taking send tool** — with no recipient/body parameters, an injected
 instruction cannot smuggle arbitrary mail through the send call. At most it can send a draft that
 already exists in Drafts (composed via `save_draft`/`draft_reply`/`update_draft`) and is visible
@@ -94,20 +96,31 @@ the index is in range, and the CRC matches — so sequential-id guessing or a ta
 rejected before any IMAP call, and a stale id from a changed mailbox set fails loudly instead
 of resolving to the wrong box. In addition, a **session whitelist** records only the ids
 actually handed back by a list/thread/search pass, and every by-id tool rejects an id that
-isn't on it — so an id must be *obtained*, not guessed or reused across sessions.
+isn't on it — so an id must be *obtained*, not guessed or reused across sessions. That includes
+the `from_message` id used to re-attach a file. Thread ids are a per-session keyed digest of the
+thread's root Message-ID, so the sender-chosen Message-ID itself never reaches the model.
 *Where:* `src/protonbound/mail.py` (`_MailboxIndex.encode`/`decode`, `_issue`/`_require_issued`).
 
-### 5. Email bodies are fenced as untrusted data
+### 5. Sender-written content is fenced as untrusted data
 `get_message` wraps the body in an explicit `<untrusted-email-content>` boundary with a
-security note, and defangs any attempt by the body to forge that boundary. The destructive
+security note, and defangs any attempt by the body to forge that boundary, including near-miss
+spellings (extra whitespace, attributes, invisible characters). The destructive
 tool's description tells the agent to get human confirmation if a deletion was *suggested by
 email content*.
-*Where:* `src/protonbound/mail.py` (`_wrap_untrusted_body`); `delete_message` description in `server.py`.
+Subjects and attachment names carry the same tag (on one line, length-bounded), as does any
+address unusual enough to hold prose; ordinary addresses stay bare. Dates are re-rendered from
+their parsed value, and malformed attachment types are replaced, so neither can carry free text.
+When `get_thread` folds a conversation it omits only quoted history, and marks where. Thread
+headers are forgeable, so text a sender wrote themselves is never dropped for matching an earlier
+message: a spoofed email cannot erase words from a genuine one.
+*Where:* `src/protonbound/mail.py` (`_wrap_untrusted_body`, `_fold_thread`, `fence_field`, `fence_odd_address`, `_clean_date`); `tests/test_untrusted_fields.py`; `delete_message` description in `server.py`.
 
 ### 6. Protocol injection is blocked
 Model- and config-supplied strings that reach IMAP are escaped and **reject CR/LF**: mailbox
 names (`_quote_mailbox`), the `from_addr` search term, and the numeric-UID check. So a value
-like `x@y"\r\nA1 DELETE INBOX` is refused, not executed.
+like `x@y"\r\nA1 DELETE INBOX` is refused, not executed. Subjects and filenames are decoded to one
+plain line, and a draft is refused if its written headers differ from those composed, so an encoded
+line break in a received subject cannot add a hidden `Bcc` to a reply.
 *Where:* `src/protonbound/mail.py` (`_imap_quoted`, `_search_criteria`, `_MailboxIndex.decode`).
 
 ### 7. Reads never mutate mailbox state
@@ -139,7 +152,7 @@ mail — isolation is structural, not policy.
 ### 11. No local persistence of mail
 ProtonBound keeps **no cache and no database** — no SQLite, no on-disk index, no copy of any
 message. Reads go to Proton Bridge live; the only state is an in-memory IMAP connection and a
-session-scoped id whitelist, both discarded when the process exits. Bridge already maintains
+session-scoped id whitelist plus reply headers for drafted replies, all discarded when the process exits. Bridge already maintains
 the local cache, so ProtonBound adds no second copy of your mail at rest to secure or leak —
 kill the process and no message data is left behind it. (Signatures are config text, not mail.)
 *Where:* `src/protonbound/mail.py` (lazy connection, no file writes; `_issued_ids` is in-memory only).
@@ -155,7 +168,8 @@ ProtonBound deliberately does **not** defend against these:
 - **A human approving a malicious send.** When `allow_smtp: true`, the send tool's description
   requires explicit human confirmation of recipient and content, but that confirmation is a
   prompt-level mitigation, not a code-enforced one — a human who confirms a poisoned send is
-  outside the boundary. Enable `allow_smtp` only where supervised sending is intended.
+  outside the boundary. Enable `allow_smtp` only where supervised sending is intended, and set
+  `send_to` to bound in code who a hijacked agent could reach.
 - **A multi-tool agent.** If the same agent also holds shell/filesystem tools, those can stage
   files or exfiltrate independently of ProtonBound. With `allow_smtp: false` (default),
   ProtonBound contributes no send capability, so it only becomes an *autonomous* exfiltration
@@ -173,6 +187,7 @@ ProtonBound deliberately does **not** defend against these:
 |---|---|
 | `permission: read-write` | adds drafting + housekeeping tools (still no send) |
 | `allow_smtp` | registers `send_draft` and imports `smtplib`; the agent can send a reviewed draft via Bridge (human-supervised). Pin `bridge_cert_sha256` when enabling |
+| `send_to` | with `allow_smtp`, `send_draft` refuses unless every To/Cc/Bcc address matches this list (addresses, `@domain`, `@*.domain`); unset allows any recipient |
 | `allow_delete` | adds `delete_message` (move to Trash) |
 | `allow_local_attachments` | lets drafts read arbitrary local files (size-capped) |
 | `require_starred` | narrows scope to starred messages only |

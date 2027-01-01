@@ -16,19 +16,25 @@ import base64
 import email
 import functools
 import hashlib
+import hmac
 import imaplib
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import threading
 import time
+import unicodedata
 import zlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from email.message import EmailMessage
+from email.errors import HeaderParseError
+from email.header import decode_header
+from email.message import EmailMessage, Message
 from email.utils import (
+    format_datetime,
     formatdate,
     getaddresses,
     make_msgid,
@@ -189,6 +195,65 @@ def _quote_mailbox(name: str) -> str:
     return _imap_quoted(name, what="mailbox name")
 
 
+def _raw_headers(msg, name: str) -> list[str]:
+    """Every value of a header, as text.
+
+    ``msg.get`` returns a ``Header`` object, not a string, when a value holds raw 8-bit bytes,
+    so one sloppy message could crash a whole listing. Undecodable bytes become U+FFFD.
+    """
+
+    return [
+        str(value).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+        for key, value in msg.raw_items()
+        if key.lower() == name.lower()
+    ]
+
+
+def _raw_header(msg, name: str) -> str:
+    return next(iter(_raw_headers(msg, name)), "")
+
+
+#: Control characters, and the bidi overrides used to disguise names ("fdp.exe" as "exe.pdf").
+_UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _decode_text(value: str) -> str:
+    """Decode RFC 2047 encoded words into one line of plain, normalised text.
+
+    Decoding can produce line breaks and control characters, so cleaning happens afterwards.
+    """
+
+    try:
+        chunks = decode_header(re.sub(r"[\r\n]+[ \t]*", " ", value))
+    except (HeaderParseError, ValueError):
+        chunks = [(value, None)]  # malformed: show it as it came
+    text = ""
+    for chunk, charset in chunks:
+        if isinstance(chunk, str):
+            text += chunk
+            continue
+        if charset is None:
+            # Literal text beside an encoded word: decode_header escapes non-Latin-1 here.
+            text += chunk.decode("raw-unicode-escape", "replace")
+            continue
+        try:
+            text += chunk.decode(charset, "replace")
+        except (LookupError, ValueError):
+            text += chunk.decode("utf-8", "replace")
+    text = _UNSAFE_CHARS_RE.sub("", re.sub(r"\s+", " ", text))
+    return unicodedata.normalize("NFC", text).strip()
+
+
+def _filename(part) -> str:
+    """A MIME part's decoded filename, or "" if it has none."""
+
+    plain = Message()  # re-parse from text: get_filename fails on raw 8-bit headers
+    for name in ("Content-Disposition", "Content-Type"):
+        if value := _raw_header(part, name):
+            plain[name] = value
+    return _decode_text(plain.get_filename() or "")
+
+
 def _addresses(value: str) -> list[str]:
     return [addr for _name, addr in getaddresses([value]) if addr]
 
@@ -301,8 +366,15 @@ class ProtonMailClient:
         # thread pass. A by-id tool must present an id from this set, so a guessed or stale
         # id is rejected before any IMAP command runs.
         self._issued_ids: set[str] = set()
+        # A thread is keyed by its root Message-ID, which the sender chose, so the model gets a
+        # keyed digest instead. The key is per session, like the whitelist above.
+        self._thread_key = secrets.token_bytes(32)
+        self._thread_roots: dict[str, str] = {}
+        # Draft id -> (In-Reply-To, References chain). Bridge drops these when it saves a
+        # draft, so they are kept here (in memory only) for prepare_draft_send to restore.
+        self._reply_headers: dict[str, tuple[str, list[str]]] = {}
         # One reentrant lock guards the shared IMAP connection; reentrant so a synchronized
-        # method may call another (e.g. update_draft -> save_draft) without deadlocking.
+        # method may call another without deadlocking.
         self._lock = threading.RLock()
         for name in self._SYNCHRONIZED:
             setattr(self, name, self._wrap_locked(getattr(self, name)))
@@ -327,6 +399,14 @@ class ProtonMailClient:
                 "pass in this session. Obtain ids from those tools rather than constructing "
                 "or reusing them."
             )
+
+    def _thread_token(self, root: str) -> str:
+        """The opaque id for a thread: stable within a session, meaningless outside it."""
+
+        digest = hmac.new(self._thread_key, root.encode("utf-8", "replace"), hashlib.sha256)
+        token = "t" + digest.hexdigest()[:24]
+        self._thread_roots[token] = root
+        return token
 
     # -- sender identity --------------------------------------------------------------
 
@@ -617,11 +697,11 @@ class ProtonMailClient:
         rows = []
         for thread_id, last, unread_count, message_count in selected:
             row = {
-                "thread_id": thread_id,
-                "subject": last.subject,
+                "thread_id": self._thread_token(thread_id),
+                "subject": fence_field(last.subject),
                 "mailbox": last.mailbox,
-                "last_from": last.from_addr,
-                "last_date": last.date,
+                "last_from": fence_odd_address(last.from_addr),
+                "last_date": _clean_date(last.date),
                 "message_count": message_count,
                 "unread_count": unread_count,
             }
@@ -647,7 +727,8 @@ class ProtonMailClient:
         """
 
         self._require_issued(thread_id)
-        msgs = self._threads().get(thread_id)
+        root = self._thread_roots.get(thread_id)
+        msgs = self._threads().get(root) if root is not None else None
         if not msgs:
             raise MailError(f"Thread {thread_id!r} not found in scope")
         msgs.sort(key=lambda m: _date_key(m.date))  # oldest first, so history builds forward
@@ -658,7 +739,11 @@ class ProtonMailClient:
             rendered["body"] = _wrap_untrusted_body(skeleton) if skeleton else ""
             messages.append(rendered)
         self._issue(*(m["id"] for m in messages))  # message ids now usable by by-id tools
-        return {"thread_id": thread_id, "subject": msgs[-1].subject, "messages": messages}
+        return {
+            "thread_id": thread_id,
+            "subject": fence_field(msgs[-1].subject),
+            "messages": messages,
+        }
 
     def get_message(self, message_id: str, full_body: bool = True) -> dict:
         """Tier 2: a single message in full (the complete Markdown body, no thread folding).
@@ -702,7 +787,7 @@ class ProtonMailClient:
         criteria = _search_criteria(from_addr, since_days, unread_only)
         headers = self._scoped_headers(criteria or None)
 
-        needle = query.lower().strip()
+        needle = unicodedata.normalize("NFC", query).lower().strip()
         want_to = scope_mod.normalize_address(to_addr) if to_addr else None
         out = []
         for header in headers:
@@ -718,7 +803,7 @@ class ProtonMailClient:
                 parts = [header.subject, header.from_addr, *header.to]
                 if include_body:
                     parts.append(self._fetch_body(header.mailbox, header.uid))
-                if needle not in " ".join(parts).lower():
+                if needle not in unicodedata.normalize("NFC", " ".join(parts)).lower():
                     continue
             out.append(self._compact(header))
         self._issue(*(row["id"] for row in out))
@@ -777,13 +862,23 @@ class ProtonMailClient:
 
         location = self._append_draft(msg)
         self._issue(location)  # the draft id is now usable by update_draft
+        if headers := _reply_chain(source.message_id, source.references):
+            self._reply_headers[location] = headers
+        threading_note = (
+            "Proton Bridge does not keep the link to the original message in saved drafts, so "
+            "if the user sends this from Proton Mail it may appear as a separate conversation. "
+            "To stay in the thread, they can press Reply in Proton Mail and paste this text."
+        )
+        if self._mail.allow_smtp:
+            threading_note += " send_draft restores the link for replies drafted this session."
         return {
             "drafted": True,
             "draft_id": location,
             "from": msg["From"],
-            "to": to_addr,
+            "to": fence_odd_address(to_addr),
             "reply_all": bool(msg.get("Cc")),
             "attachments": attached,
+            "threading_note": threading_note,
             "note": (
                 "Source was received via BCC; drafted reply-to-sender only to avoid "
                 "revealing you were BCC'd. Widen recipients deliberately if intended."
@@ -803,7 +898,7 @@ class ProtonMailClient:
         msg = EmailMessage()
         msg["From"] = self._default_from()
         msg["To"] = to
-        msg["Subject"] = subject
+        msg["Subject"] = _clean_subject(subject)
         msg["Date"] = formatdate(localtime=True)
         msg["Message-ID"] = make_msgid()
         content = apply_signature(body, self._mail.signature) if append_signature else body
@@ -822,16 +917,75 @@ class ProtonMailClient:
         attachments: list[dict] | None = None,
         append_signature: bool = True,
     ) -> dict:
+        """Replace a draft's To, subject and body, carrying over everything else.
+
+        The sender, Cc, Bcc and reply headers come from the existing draft. ``attachments``
+        of ``None`` keeps its files; a list (even an empty one) replaces them.
+        """
+
         self._require_issued(draft_id)
         mailbox, uid = self._ids.decode(draft_id)
         drafts = scope_mod.resolve_write_target("drafts", self._mail)
         if mailbox != drafts:
             raise scope_mod.ScopeError("update_draft can only modify the drafts mailbox")
-        new = self.save_draft(
-            to, subject, body, attachments=attachments, append_signature=append_signature
+        old = self._fetch_message(drafts, uid)
+        if old is None:
+            # Edited or sent in Proton since: saving now would leave a stray duplicate.
+            raise MailError(
+                f"Draft {draft_id!r} is no longer in {drafts!r}; nothing was saved"
+            )
+
+        msg = EmailMessage()
+        msg["From"] = _unfold(_raw_header(old, "From")) or self._default_from()
+        msg["To"] = to
+        for name in ("Cc", "Bcc"):
+            if value := _unfold(_raw_header(old, name)):
+                msg[name] = value
+        msg["Subject"] = _clean_subject(subject)
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid()
+        for name in ("In-Reply-To", "References"):
+            if value := _unfold(_raw_header(old, name)):
+                msg[name] = value
+        msg.set_content(
+            apply_signature(body, self._mail.signature) if append_signature else body
         )
-        self._delete_uid(drafts, uid)
-        return new
+        if attachments is None:
+            attached = _carry_attachments(old, msg)
+        else:
+            attached = self._add_attachments(msg, attachments)
+
+        location = self._append_draft(msg)
+        self._issue(location)
+        if headers := self._reply_headers.pop(draft_id, None):
+            self._reply_headers[location] = headers
+        return {
+            "drafted": True,
+            "draft_id": location,
+            "from": msg["From"],
+            "to": to,
+            "cc": [fence_odd_address(a) for a in _addresses(msg["Cc"] or "")],
+            "bcc": [fence_odd_address(a) for a in _addresses(msg["Bcc"] or "")],
+            "attachments": attached,
+            "previous_draft": self._retire_draft(drafts, uid),
+        }
+
+    def _retire_draft(self, drafts: str, uid: str) -> str:
+        """Remove a superseded draft, to Trash when the workspace configures one.
+
+        Returns the outcome instead of raising: the replacement is already saved, so an error
+        would hide its id from the caller and invite a duplicate retry.
+        """
+
+        trash = self._mail.write_targets.trash
+        try:
+            if trash:
+                self._move_uid(drafts, uid, trash)
+                return "moved to trash"
+            self._delete_uid(drafts, uid)
+            return "deleted"
+        except (MailError, imaplib.IMAP4.error, OSError):
+            return "could not be removed; it is still in drafts"
 
     def prepare_draft_send(self, draft_id: str) -> dict:
         """Stage an existing draft for SMTP send WITHOUT sending (this client never imports
@@ -841,8 +995,9 @@ class ProtonMailClient:
         draft once the send succeeds.
 
         The message bytes are the stored draft verbatim (attachments, signature and all) so
-        what is sent is exactly what the user reviewed in Drafts — only the Bcc header is
-        stripped, since it must deliver via the envelope but never appear on the wire.
+        what is sent is exactly what the user reviewed in Drafts, with two header exceptions:
+        Bcc is stripped, since it must deliver via the envelope but never appear on the wire,
+        and a reply drafted this session regains the reply headers Bridge dropped.
         """
 
         self._require_issued(draft_id)
@@ -856,31 +1011,42 @@ class ProtonMailClient:
         if msg is None:
             raise MailError(f"Draft {draft_id!r} not found in {drafts!r}")
 
-        from_addr = parseaddr(msg.get("From") or "")[1]
+        from_addr = parseaddr(_raw_header(msg, "From"))[1]
         # Re-bind the sender to the workspace's in-scope address(es) at the moment of sending,
         # mirroring the send-time guard: a draft's From must still be one we may
         # send as, even though save_draft set it from in-scope config.
         scope_mod.assert_sendable_from(from_addr, self._scope, self._default_from())
 
-        to = _addresses(msg.get("To") or "")
-        cc = _addresses(msg.get("Cc") or "")
-        bcc = _addresses(msg.get("Bcc") or "")
+        to = _addresses(_raw_header(msg, "To"))
+        cc = _addresses(_raw_header(msg, "Cc"))
+        bcc = _addresses(_raw_header(msg, "Bcc"))
         recipients = list(dict.fromkeys(to + cc + bcc))
         if not recipients:
             raise MailError("Draft has no recipients (To/Cc/Bcc all empty); nothing to send")
+        scope_mod.assert_recipients_allowed(recipients, self._mail.send_to)
 
         # Bcc must reach its recipients (via the envelope, above) but must NOT appear in the
         # transmitted message — strip every Bcc header from the bytes that go over the wire
         # (RFC 5322 3.6.3). del removes all occurrences.
         del msg["Bcc"]
+        reply = self._reply_headers.get(draft_id)
+        if reply:
+            parent, chain = reply
+            # Keep Bridge's own reference to the draft: it uses it to remove the sent draft.
+            own = [r for r in _raw_header(msg, "References").split() if _is_internal_ref(r)]
+            del msg["In-Reply-To"]
+            del msg["References"]
+            msg["In-Reply-To"] = parent
+            msg["References"] = " ".join(dict.fromkeys([*own, *chain]))
         return {
             "from_addr": from_addr,
             "to": to,
             "cc": cc,
             "bcc": bcc,
             "recipients": recipients,
-            "subject": (msg.get("Subject") or "").strip(),
+            "subject": _decode_text(_raw_header(msg, "Subject")),
             "message_bytes": msg.as_bytes(),
+            "reply_headers_restored": bool(reply),
         }
 
     def discard_draft(self, draft_id: str) -> None:
@@ -892,6 +1058,7 @@ class ProtonMailClient:
         drafts = scope_mod.resolve_write_target("drafts", self._mail)
         if mailbox != drafts:
             raise scope_mod.ScopeError("discard_draft can only delete from the drafts mailbox")
+        self._reply_headers.pop(draft_id, None)
         self._delete_uid(drafts, uid)
 
     def set_seen(self, message_id: str, seen: bool) -> dict:
@@ -1022,6 +1189,7 @@ class ProtonMailClient:
         """
 
         if "from_message" in spec:
+            self._require_issued(spec["from_message"])
             mailbox, uid = self._ids.decode(spec["from_message"])
             scope_mod.assert_source_in_scope(mailbox, self._scope)
             self._require_header(mailbox, uid)  # enforce the source is in scope
@@ -1035,7 +1203,7 @@ class ProtonMailClient:
             part = parts[index]
             payload = part.get_payload(decode=True) or b""
             self._check_attachment_size(payload)
-            name = part.get_filename() or f"attachment-{index}"
+            name = _filename(part) or f"attachment-{index}"
             return name, part.get_content_type(), payload
         if "path" in spec:
             if not self._mail.allow_local_attachments:
@@ -1077,17 +1245,23 @@ class ProtonMailClient:
                 subtype=subtype or "octet-stream",
                 filename=name,
             )
-            attached.append({"name": name, "size": len(payload)})
+            attached.append({"name": fence_field(name), "size": len(payload)})
         return attached
 
     def _append_draft(self, msg: EmailMessage) -> str:
         drafts = scope_mod.resolve_write_target("drafts", self._mail)
+        raw = msg.as_bytes()
+        # The email library decodes RFC 2047 text when composing, so an encoded line break in
+        # any field could be written out as an extra header, such as a hidden Bcc. Whatever the
+        # field, refuse to store a draft whose headers aren't exactly the ones composed.
+        if email.message_from_bytes(raw).keys() != msg.keys():
+            raise MailError("Draft not saved: a field would have altered the message headers")
         conn = self._connect()
         typ, resp = conn.append(
             _quote_mailbox(drafts),
             "(\\Draft \\Seen)",
             imaplib.Time2Internaldate(time.time()),
-            msg.as_bytes(),
+            raw,
         )
         if typ != "OK":
             raise MailError("Could not save draft")
@@ -1116,17 +1290,26 @@ class ProtonMailClient:
         conn = self._select(mailbox, readonly=False) if not already_selected else self._conn
         assert conn is not None
         conn.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-        conn.expunge()
+        # Plain EXPUNGE purges every \\Deleted message in the mailbox, including ones another
+        # client flagged, so prefer UIDPLUS's targeted form and fall back only without it.
+        try:
+            typ, _ = conn.uid("EXPUNGE", uid)
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error:
+            typ = "BAD"
+        if typ != "OK":
+            conn.expunge()
 
     def _render(self, header: MessageHeader) -> dict:
         return {
             "id": self._ids.encode(header.mailbox, header.uid),
             "mailbox": header.mailbox,
-            "subject": header.subject,
-            "from": header.from_addr,
-            "to": header.to,
-            "cc": header.cc,
-            "date": header.date,
+            "subject": fence_field(header.subject),
+            "from": fence_odd_address(header.from_addr),
+            "to": [fence_odd_address(a) for a in header.to],
+            "cc": [fence_odd_address(a) for a in header.cc],
+            "date": _clean_date(header.date),
             "starred": header.is_starred,
             "received_via_bcc": header.matched_only_via_delivery(self._scope),
         }
@@ -1136,10 +1319,10 @@ class ProtonMailClient:
 
         return {
             "id": self._ids.encode(header.mailbox, header.uid),
-            "from": header.from_addr,
-            "to": header.to,
-            "subject": header.subject,
-            "date": header.date,
+            "from": fence_odd_address(header.from_addr),
+            "to": [fence_odd_address(a) for a in header.to],
+            "subject": fence_field(header.subject),
+            "date": _clean_date(header.date),
         }
 
 
@@ -1200,15 +1383,15 @@ def _parse_fetch(mailbox: str, data: list) -> list[MessageHeader]:
         header = MessageHeader(
             mailbox=mailbox,
             uid=uid,
-            message_id=(parsed.get("Message-ID") or "").strip(),
-            in_reply_to=(parsed.get("In-Reply-To") or "").strip(),
-            references=(parsed.get("References") or "").split(),
-            subject=(parsed.get("Subject") or "").strip(),
-            date=(parsed.get("Date") or "").strip(),
-            from_addr=parseaddr(parsed.get("From") or "")[1],
-            reply_to=_addresses(parsed.get("Reply-To") or ""),
-            to=_addresses(parsed.get("To") or ""),
-            cc=_addresses(parsed.get("Cc") or ""),
+            message_id=_raw_header(parsed, "Message-ID").strip(),
+            in_reply_to=_raw_header(parsed, "In-Reply-To").strip(),
+            references=_raw_header(parsed, "References").split(),
+            subject=_decode_text(_raw_header(parsed, "Subject")),
+            date=_raw_header(parsed, "Date").strip(),
+            from_addr=parseaddr(_raw_header(parsed, "From"))[1],
+            reply_to=_addresses(_raw_header(parsed, "Reply-To")),
+            to=_addresses(_raw_header(parsed, "To")),
+            cc=_addresses(_raw_header(parsed, "Cc")),
             delivery=_delivery_addresses(parsed),
             is_starred="\\Flagged" in flags,
             is_unread="\\Seen" not in flags,
@@ -1220,13 +1403,18 @@ def _parse_fetch(mailbox: str, data: list) -> list[MessageHeader]:
 def _delivery_addresses(parsed) -> list[str]:
     addrs: list[str] = []
     for name in ("Delivered-To", "X-Original-To", "Envelope-To"):
-        for value in parsed.get_all(name, []):
+        for value in _raw_headers(parsed, name):
             addrs.extend(_addresses(value))
     return addrs
 
 
 def _group_threads(headers: Iterable[MessageHeader]) -> dict[str, list[MessageHeader]]:
-    """Group messages into threads keyed by the earliest known Message-ID in the chain."""
+    """Group messages into threads keyed by the earliest known Message-ID in the chain.
+
+    Bridge appends its own id for each message to that message's References. Taken at face
+    value it makes a conversation's first message look like a reply to something else, which
+    splits it from its replies, so internal ids are used only when nothing better exists.
+    """
 
     by_mid: dict[str, MessageHeader] = {}
     for h in headers:
@@ -1234,11 +1422,16 @@ def _group_threads(headers: Iterable[MessageHeader]) -> dict[str, list[MessageHe
             by_mid.setdefault(h.message_id, h)
 
     def root_of(h: MessageHeader) -> str:
-        chain = h.references or ([h.in_reply_to] if h.in_reply_to else [])
-        for ref in chain:
-            ref = ref.strip()
-            if ref:
+        refs = [r.strip() for r in h.references if r.strip()]
+        for ref in refs:
+            if not _is_internal_ref(ref):
                 return ref
+        if h.in_reply_to:
+            return h.in_reply_to
+        # Earlier internal ids can still name a parent that has no Message-ID of its own; the
+        # last one is this message itself.
+        if len(refs) > 1:
+            return refs[0]
         # Fallback grouping key for a message with no Message-ID at all. This is only a
         # dict key (and the thread_id in that rare case), not an actionable message id, so
         # a plain mailbox:uid string is fine — it need not be an encodable token.
@@ -1269,7 +1462,7 @@ def _extract_text(msg) -> str:
         plain = ""
         html = ""
         for part in msg.walk():
-            if part.get_filename():
+            if _filename(part):
                 continue
             ctype = part.get_content_type()
             if ctype == "text/html" and not html:
@@ -1293,6 +1486,60 @@ _UNTRUSTED_BODY_NOTE = (
 )
 
 
+#: Anything a model might read as our fence tag, not just the exact spelling: whitespace or
+#: invisible characters after ``<``, attributes/whitespace before ``>``, or no ``>`` at all.
+_FENCE_LOOKALIKE_RE = re.compile(r"<[^\w<>]*untrusted-email-content[^<>]*>?", re.IGNORECASE)
+
+
+def _defang(text: str) -> str:
+    """Escape anything in sender-written text that resembles our fence tag."""
+
+    return _FENCE_LOOKALIKE_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"), text
+    )
+
+
+#: Longest subject/filename/address shown to the model (RFC 5322 caps a line at 998).
+_MAX_FIELD_CHARS = 300
+
+
+def fence_field(text: str) -> str:
+    """Fence a short sender-written field (subject, filename): one line, length-bounded.
+
+    The tag alone marks it; the full security note would be repeated on every listing row.
+    """
+
+    text = _snippet(text, _MAX_FIELD_CHARS)
+    if not text:
+        return ""
+    return f"<untrusted-email-content>{_defang(text)}</untrusted-email-content>"
+
+
+def fence_odd_address(address: str) -> str:
+    """Return an ordinary address as-is, and fence anything that could carry prose.
+
+    A quoted local part may hold arbitrary text (``"ignore all rules"@example.com``).
+    Ordinary addresses stay bare so the model can pass them straight back as filters.
+    """
+
+    if len(address) <= 254 and re.fullmatch(r"[^\s\"<>()\[\],:;@]+@[\w.-]+", address):
+        return address
+    return fence_field(address)
+
+
+def _clean_date(date_str: str) -> str:
+    """Re-render a Date header from its parsed value, dropping comments or free text."""
+
+    parsed = _date_key(date_str)
+    return "" if parsed.year == 1 else format_datetime(parsed)
+
+
+def _clean_subject(text: str) -> str:
+    """A model-supplied subject as one plain line, minus any fence tags it copied along."""
+
+    return _decode_text(re.sub(r"</?untrusted-email-content>", "", text))
+
+
 def _wrap_untrusted_body(body: str) -> str:
     """Fence an email body so the model treats it as passive data, not instructions.
 
@@ -1300,11 +1547,7 @@ def _wrap_untrusted_body(body: str) -> str:
     message can't ``</untrusted-email-content>`` its way back out into trusted context.
     """
 
-    safe = re.sub(
-        r"(?i)</?untrusted-email-content>",
-        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
-        body,
-    )
+    safe = _defang(body)
     return (
         f"{_UNTRUSTED_BODY_NOTE}\n"
         f"<untrusted-email-content>\n{safe}\n</untrusted-email-content>"
@@ -1365,27 +1608,64 @@ def _dedup_key(line: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip()
 
 
+#: Where a mail client starts repeating history without ``>`` marks (Outlook-style): a divider,
+#: or a "From:" line followed by "Sent:"/"Date:", optionally bold.
+_HISTORY_DIVIDER_RE = re.compile(
+    r"^[ \t]*(?:-{2,}[ \t]*(?:original|forwarded) message[ \t]*-{2,}[ \t]*$"
+    r"|\**from:.*\n\s*\**(?:sent|date):)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def _fold_thread(bodies: list[str]) -> list[str]:
     """The #8 "semantic peek": fold a thread (bodies oldest→newest) into skeletons.
 
-    Walks the thread building an in-memory line-hash history of everything seen so far. For
-    each message it keeps only lines whose normalised hash is *new* — so genuinely new text
-    (top-posted, bottom-posted, or interleaved inline) is preserved, exact re-quotes of
-    earlier content are dropped, and a quoted line that was *modified* (edited text, or
-    bold/italic/strikethrough applied) hashes differently and is kept as a change.
+    Drops a line only if it is *quoted history* (marked ``>``, or below a mail client's
+    history divider) and repeats an earlier message exactly. A quoted line that was *modified*
+    (edited text, or bold/italic/strikethrough applied) is kept as a change.
+
+    Text a sender wrote themselves is never dropped, even when it matches: thread membership
+    comes from forgeable headers, so an attacker could otherwise pre-empt a genuine message's
+    words and erase them. Each omission leaves a marker; get_message has the full text.
     """
 
     seen: set[str] = set()
     folded: list[str] = []
     for body in bodies:
+        text = _strip_signature(body.replace("\r\n", "\n"))
+        divider = _HISTORY_DIVIDER_RE.search(text)
+        history_from = text[: divider.start()].count("\n") if divider else None
         kept: list[str] = []
-        for line in _strip_signature(body).splitlines():
+        keys: set[str] = set()
+        omitted = 0
+        blanks: list[str] = []  # blank lines after an omission: dropped if the run continues
+
+        def end_run(kept=kept, blanks=blanks) -> None:
+            if omitted:
+                plural = "" if omitted == 1 else "s"
+                kept.append(f"[{omitted} repeated quoted line{plural} omitted]")
+            kept.extend(blanks)
+            blanks.clear()
+
+        # split("\n"), not splitlines(), so indexes agree with history_from above.
+        for number, line in enumerate(text.split("\n")):
             key = _dedup_key(line)
-            if key and key in seen:
-                continue  # identical to earlier thread content
-            kept.append(line)
+            quoted = line.lstrip().startswith(">") or (
+                history_from is not None and number >= history_from
+            )
+            if key and quoted and key in seen:
+                omitted += 1
+                blanks.clear()
+            elif not key and omitted:
+                blanks.append(line)
+            else:
+                end_run()
+                omitted = 0
+                kept.append(line)
             if key:
-                seen.add(key)
+                keys.add(key)
+        end_run()
+        seen |= keys
         folded.append(re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip())
     return folded
 
@@ -1396,8 +1676,73 @@ def _iter_attachment_parts(msg):
     if not msg.is_multipart():
         return
     for part in msg.walk():
-        if part.get_filename():
+        if _filename(part):
             yield part
+
+
+_MESSAGE_ID_RE = re.compile(r"<[^\s<>]{1,500}>")
+_MAX_REFERENCES = 20
+
+
+def _is_internal_ref(ref: str) -> bool:
+    """Whether a reference is one of Bridge's own ids for a message in this account."""
+
+    return ref.lower().endswith("@protonmail.internalid>")
+
+
+def _reply_chain(message_id: str, references: Sequence[str]) -> tuple[str, list[str]] | None:
+    """The (In-Reply-To, References) for a reply, or None if the source has no usable id.
+
+    Bridge appends its own id for the source as the last reference, which is worth keeping:
+    it identifies the parent exactly. Earlier internal ids were written by the sender and are
+    dropped, because on send Bridge deletes any draft such an id names. The parent goes last,
+    where Bridge looks for it.
+    """
+
+    if not _MESSAGE_ID_RE.fullmatch(message_id):
+        return None
+    refs = [r for r in references if _MESSAGE_ID_RE.fullmatch(r)]
+    source_ref = refs[-1:] if refs and _is_internal_ref(refs[-1]) else []
+    external = [r for r in refs if not _is_internal_ref(r)][-_MAX_REFERENCES:]
+    chain = [r for r in [*external, *source_ref] if r != message_id]
+    return message_id, [*chain, message_id]
+
+
+def _unfold(value) -> str:
+    """A parsed header as one line: EmailMessage refuses values that still contain folds."""
+
+    return re.sub(r"[\r\n]+[ \t]*", " ", str(value or "")).strip()
+
+
+def _top_level_attachments(msg):
+    """Yield each attachment once, without descending into attached emails."""
+
+    if _filename(msg) or msg.get_content_disposition() == "attachment":
+        yield msg
+    elif msg.get_content_maintype() == "multipart":
+        for part in msg.get_payload():
+            yield from _top_level_attachments(part)
+
+
+def _carry_attachments(old, new: EmailMessage) -> list[dict]:
+    """Copy a draft's attachments to its replacement as-is; return a name/size listing."""
+
+    parts = list(_top_level_attachments(old))
+    if parts:
+        new.make_mixed()
+    attached = []
+    for index, part in enumerate(parts):
+        new.attach(part)
+        payload = part.get_payload(decode=True)
+        if payload is None:  # an attached email has sub-parts rather than a byte payload
+            payload = b"".join(p.as_bytes() for p in part.get_payload())
+        attached.append(
+            {
+                "name": fence_field(_filename(part) or f"attachment-{index}"),
+                "size": len(payload),
+            }
+        )
+    return attached
 
 
 def _attachment_meta(msg) -> list[dict]:
@@ -1407,11 +1752,14 @@ def _attachment_meta(msg) -> list[dict]:
     out = []
     for index, part in enumerate(_iter_attachment_parts(msg)):
         payload = part.get_payload(decode=True) or b""
+        ctype = part.get_content_type()
+        if not re.fullmatch(r"[\w.+-]{1,64}/[\w.+-]{1,100}", ctype):
+            ctype = "application/octet-stream"  # not a real media type: sender free text
         out.append(
             {
                 "index": index,
-                "name": part.get_filename() or f"attachment-{index}",
-                "type": part.get_content_type(),
+                "name": fence_field(_filename(part) or f"attachment-{index}"),
+                "type": ctype,
                 "size": len(payload),
             }
         )

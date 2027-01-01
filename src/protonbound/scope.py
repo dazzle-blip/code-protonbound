@@ -19,6 +19,7 @@ in the delivery headers.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 
 from .config import MailConfig, ScopeConfig
@@ -132,6 +133,42 @@ def assert_sendable_from(from_addr: str, scope: ScopeConfig, default_from: str) 
         raise ScopeError(
             f"Refusing to send as {from_addr!r}: a workspace may only send from its "
             f"in-scope address(es) {sorted(allowed)}."
+        )
+
+
+#: A plain ``local@domain``. Anything fancier (quoted locals, a second ``@``, separators) is
+#: refused under an allow-list: the SMTP layer re-parses addresses, and could read it differently.
+_PLAIN_ADDRESS_RE = re.compile(r"[^\s@<>()\[\]\\,:;\"]+@([a-z0-9-]+(?:\.[a-z0-9-]+)*)")
+
+
+def _recipient_allowed(address: str, send_to: Iterable[str]) -> bool:
+    address = address.lower()
+    match = _PLAIN_ADDRESS_RE.fullmatch(address)
+    if not match:
+        return False
+    domain = match.group(1)
+    for entry in send_to:
+        if entry.startswith("@*."):
+            if domain.endswith(entry[2:]):  # ".example.net": subdomains, not the domain itself
+                return True
+        elif entry in (address, f"@{domain}"):
+            return True
+    return False
+
+
+def assert_recipients_allowed(recipients: Iterable[str], send_to: list[str] | None) -> None:
+    """Guard called before an SMTP send: every recipient must match ``mail.send_to``.
+
+    ``None`` means no allow-list is configured; an empty list allows no one.
+    """
+
+    if send_to is None:
+        return
+    blocked = [r for r in recipients if not _recipient_allowed(r, send_to)]
+    if blocked:
+        raise ScopeError(
+            f"Not sent: {blocked} not in this workspace's send_to allow-list. The draft is "
+            "still in Drafts for the user to review and send from Proton Mail."
         )
 
 

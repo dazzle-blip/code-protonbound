@@ -165,7 +165,7 @@ in code, so it can't be steered:
 
 - **Signatures** are appended verbatim by code under the RFC 3676 `-- ` delimiter — the
   model only chooses *whether* to include one, never authors it.
-- **Thread folding + quote de-duplication** collapse repeated quoted history (edited
+- **Thread folding + quote de-duplication** collapse repeated quoted history into a short marker (edited
   quotes preserved) before the model ever sees the thread.
 - **Attachments are forwarded, not read through the AI** — an in-scope file can be
   re-attached to a draft by reference, without its bytes ever passing into or out of the
@@ -194,9 +194,9 @@ invariants it enforces live in **[`SECURITY_MODEL.md`](SECURITY_MODEL.md)**.
 
 ### Malicious content — assume every message is hostile
 
-- **Bodies are fenced** in an explicit `<untrusted-email-content>` boundary, and the
+- **Bodies, subjects and attachment names are fenced** in an explicit `<untrusted-email-content>` boundary, and the
   boundary is defanged if the message tries to forge it.
-- **Message ids are opaque, integrity-checked, and session-whitelisted** — guessing or
+- **Message and thread ids are opaque, integrity-checked, and session-whitelisted** — guessing or
   replaying an id is rejected before any IMAP call.
 - **Protocol injection is blocked** — model/config strings that reach IMAP are escaped
   and reject CR/LF, so `x\r\nA1 DELETE INBOX` is refused, not executed.
