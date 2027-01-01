@@ -1,160 +1,96 @@
 # How ProtonBound compares
 
-Most email MCP servers compete on capability. Every capability an agent holds is also available to a
-malicious email that hijacks it. **ProtonBound competes on containment.**
+Most email MCP servers compete on **capability**. Every capability an agent holds is also available to a
+malicious email that hijacks it. ProtonBound competes on **containment**.
 
-We found no other server that combines all of these:
+Each project below is rated on three things:
 
-- **Mandatory scope.** ProtonBound will not start without a list of permitted folders.
-- **An explicit tool list.** Nothing is exposed unless you name it, including after an update.
-- **Sending that can be removed**, not only disabled.
-- **Untrusted text fenced at the source**, including subjects and attachment names.
-- **Drafting inside those limits**, for a person to review and send.
-- **One isolated process per workspace.**
-- **Fewer tokens.** HTML becomes Markdown and repeated quotes are folded, which costs less and leaves less
-  room for hidden instructions.
+- **Scoping.** ProtonBound reads only the folders you list, offers only the tools you name and runs one
+  workspace per process.
+- **Prompt-injection defence.** ProtonBound fences sender-written text as untrusted, including subjects and
+  file names, and strips common hidden text.
+- **Tokens.** ProtonBound converts HTML to Markdown and folds repeated quotes, so less text reaches the
+  model.
 
-> Written by the ProtonBound project, with AI assistance, from each project's public code and
-> documentation in January 2027. It compares security controls and token use, not
-> features. Star counts are from 1 January 2027. We did not run most of
-> these projects. "None found" means we looked and did not find it. Projects change, so verify before
-> relying on this. [Report corrections](https://github.com/dazzle-blip/code-protonbound/issues).
+## Proton-specific
 
-## Proton Mail servers
+**[`proton-mail-bridge-client`](https://github.com/googlarz/proton-mail-bridge-client)** — the most-starred
+Proton server we found (JavaScript, 114★).
+- *Strengths:* 129 tools, local search, approval prompts and an audit log.
+- *Where it's weaker:* its own default mode sends without approval, though its Claude Desktop setup allows
+  drafts only. No folder restriction found (*scoping*). It scores messages for risk but does not fence them
+  (*injection*). It keeps a local index of your mail, a second copy to protect.
 
-| Project | Stars | Folder scope | Sending | Untrusted content | Bridge certificate |
-|---|---|---|---|---|---|
-| **ProtonBound** | | Mandatory | Disabled by default; can be enabled or deleted | Fenced, including subjects and file names | Explicit pin; mandatory for a remote Bridge |
-| [proton-mail-bridge-client](#proton-mail-bridge-client) | 114 | None found | Enabled unless a mode is set; its Claude Desktop setup allows drafts only | Risk scoring and warnings | Not verified on the local machine unless supplied |
-| [jorgenclaw/proton-mcp](#jorgenclawproton-mcp) | 39 | None found | Enabled | None found | Not verified |
-| [Mailpouch](#mailpouch) | 21 | Optional | Disabled by default | None found | Required unless overridden |
-| [proton-bridge-mcp](#proton-bridge-mcp) | 11 | None found | Enabled | Fenced | Trusts the first certificate it sees |
-| [Proton Safe](#proton-safe) | 9 | None found | No sending code | General instruction to the AI; no fence found | Not verified |
-| [kingbin/proton-mcp](#kingbinproton-mcp) | 0 | Mandatory | No sending; read-only | Fenced | Explicit pin, mandatory |
+**[`proton-mcp`](https://github.com/jorgenclaw/proton-mcp)** — jorgenclaw's full Proton suite (JavaScript,
+39★).
+- *Strengths:* covers Mail, Pass, Drive, Calendar and VPN in one server.
+- *Where it's weaker:* that breadth is the blast radius. One hijacked agent can reach every connected
+  service. It sends directly, with no folder restriction (*scoping*) or fencing (*injection*) found, and
+  returns raw HTML when there is no plain text (*tokens*). It does not verify Bridge's certificate.
 
-## General email servers
+**[`mailpouch`](https://github.com/chandshy/mailpouch)** — a configurable Proton server (TypeScript, 21★).
+- *Strengths:* read-only by default, with separate permissions for each connected application.
+- *Where it's weaker:* up to 86 tools. Folder limits are optional, and an empty list means no limit
+  (*scoping*). No fencing (*injection*) or quote folding (*tokens*) found.
+
+**[`proton-bridge-mcp`](https://github.com/miketigerblue/proton-bridge-mcp)** — a close design peer (Python,
+macOS only, 11★).
+- *Strengths:* fences message text and pins Bridge's certificate automatically.
+- *Where it's weaker:* it exposes the whole mailbox (*scoping*). Sending needs an acknowledgement, but the
+  agent supplies it, so a hijacked agent can too. Its pin trusts whatever answers first; ProtonBound pins a
+  fingerprint you confirm. No Markdown conversion or quote folding found (*tokens*).
+
+**[`proton-safe-mcp`](https://github.com/fbossiere/proton-safe-mcp)** — reads mail and saves drafts (Python,
+Linux only, 9★).
+- *Strengths:* contains no sending code, and returns text from PDF, TXT and CSV attachments.
+- *Where it's weaker:* no folder restriction or per-tool list found (*scoping*). It tells the AI that email is
+  untrusted but does not fence the text (*injection*). **It does not verify Bridge's certificate**, so it
+  would not detect another program posing as Bridge. It opens untrusted PDFs in the process connected to your
+  mail. Its drafts carry plain text and HTML, and in our tests Bridge kept only the HTML. No quote folding
+  found (*tokens*).
+- *On sending:* ProtonBound's can be disabled (default), enabled or
+  [deleted](configuration.md#remove-sending-completely).
+
+**[`proton-mcp`](https://github.com/kingbin/proton-mcp)** — kingbin's read-only server (TypeScript, macOS
+only, 0★).
+- *Strengths:* mandatory folder list, fenced text and a mandatory certificate pin.
+- *Where it's weaker:* it only reads. It cannot draft or organise mail. No quote folding found (*tokens*).
+  ProtonBound with `permission: readonly` covers the same role on Windows, macOS and Linux.
+
+## Generic IMAP/SMTP
 
 These can work with Bridge but are not built around it or its self-signed certificate.
 
-| Project | Stars | Folder scope | Sending | Untrusted content |
-|---|---|---|---|---|
-| **ProtonBound** | | Mandatory | Disabled by default; can be enabled or deleted | Fenced, including subjects and file names |
-| [mcp-email-server](#mcp-email-server) | 471 | None found | Blocked until recipients are listed | Noted in tool descriptions |
-| [email-mcp](#email-mcp) | 190 | None found | Enabled unless set to read-only | None found |
-| [mail-mcp](#mail-mcp) | 140 | None found | Disabled by default | HTML sanitised; no fence found |
+**[`mcp-email-server`](https://github.com/Wh1isper/mcp-email-server)** — the popular baseline (Python, 471★).
+- *Strengths:* the most widely used here. Sending is blocked until you list who can be emailed.
+- *Where it's weaker:* it limits recipients, but no limit found on which folders are read (*scoping*). Deleting
+  and organising are allowed unless turned off. It warns about untrusted content in tool descriptions but does
+  not fence the text (*injection*). No quote folding found (*tokens*).
 
-## Proton servers in detail
+**[`email-mcp`](https://github.com/codefuturist/email-mcp)** — the feature-rich option (TypeScript, 190★).
+- *Strengths:* 52 tools, including scheduling, templates and alerts.
+- *Where it's weaker:* sending is on unless you choose read-only. No folder restriction (*scoping*) or fencing
+  (*injection*) found. It removes quotes only when the agent asks (*tokens*).
 
-### proton-mail-bridge-client
+**[`mail-mcp`](https://github.com/tecnologicachile/mail-mcp)** — a security-minded generic server (Rust, 140★).
+- *Strengths:* sending is off by default, HTML is sanitised, and it supports Exchange and Microsoft 365.
+- *Where it's weaker:* no folder restriction found (*scoping*). Sanitising removes dangerous markup but not
+  plain text that instructs the agent, and no fence was found (*injection*). No Markdown conversion or quote
+  folding found (*tokens*).
 
-[googlarz/proton-mail-bridge-client](https://github.com/googlarz/proton-mail-bridge-client) · 114 stars ·
-JavaScript · MIT. 129 tools, including local search, automation and a command line. The most-starred
-Proton-specific server we found.
+## The common thread
 
-- **Scope:** no folder restriction found. ProtonBound requires one.
-- **Sending:** its own default mode permits sending without approval. ProtonBound's default cannot send.
-- **Injection:** scores messages for risk. ProtonBound fences every message, whether or not it looks
-  suspicious.
-- **Data at rest:** keeps a local index of your mail, a second copy to protect. ProtonBound keeps none.
-- **Tokens:** folds quoted history in plain text. ProtonBound also converts HTML to Markdown first, so
-  quotes in HTML mail are folded too.
+We found no other server that combines **mandatory folder limits**, **a tool list you write yourself**,
+**drafting with sending you can delete**, **fenced untrusted text**, **one process per workspace** and
+**folded quotes**. The others are often more capable. That capability is what an injected instruction turns
+against you.
 
-### jorgenclaw/proton-mcp
-
-[jorgenclaw/proton-mcp](https://github.com/jorgenclaw/proton-mcp) · 39 stars · JavaScript · MIT. 36 tools
-across Mail, Pass, Drive, Calendar and VPN. No changes since its first release in March 2026.
-
-- **Scope:** no folder restriction found, and one hijacked agent can reach every connected service.
-  ProtonBound is mail only.
-- **Sending:** sends directly, with no draft step.
-- **Injection:** no fencing found. Message text goes straight to the model.
-- **Tokens:** returns raw HTML when a message has no plain text. No quote folding found.
-
-### Mailpouch
-
-[chandshy/mailpouch](https://github.com/chandshy/mailpouch) · 21 stars · TypeScript · MIT. Up to 86 tools,
-with a settings page and separate permissions for each connected application.
-
-- **Scope:** folder restriction is optional, and an empty list means no restriction. In ProtonBound an
-  empty list is an error.
-- **Surface:** up to 86 tools against ProtonBound's 16, each of which must be listed.
-- **Injection:** no fencing found.
-- **Tokens:** reduces HTML to text. No quote folding found.
-
-### proton-bridge-mcp
-
-[miketigerblue/proton-bridge-mcp](https://github.com/miketigerblue/proton-bridge-mcp) · 11 stars · Python ·
-MIT. 10 tools, macOS only. Fences message text and removes invisible characters.
-
-- **Scope:** exposes the whole mailbox.
-- **Sending:** requires an acknowledgement, but the agent supplies it, so a hijacked agent can too.
-- **Certificate:** trusts whatever answers first. ProtonBound pins a fingerprint you confirm.
-- **Tokens:** returns plain text, with HTML on request. No Markdown conversion or quote folding found.
-
-### Proton Safe
-
-[fbossiere/proton-safe-mcp](https://github.com/fbossiere/proton-safe-mcp) · 9 stars · Python · MIT. 14 tools
-that read mail and save drafts. Linux only; Windows support is not yet released.
-
-- **Scope:** no folder restriction found, and no per-tool list.
-- **Sending:** contains no sending code. ProtonBound's can be disabled (default), enabled or
-  [deleted](configuration.md#remove-sending-completely).
-- **Certificate:** checking is disabled, so another program answering on Bridge's port would not be
-  detected. ProtonBound refuses one once the certificate is pinned.
-- **Injection:** tells the AI in general terms that email is untrusted. ProtonBound fences the text itself.
-- **Attachments:** returns text from PDF, TXT and CSV files to the AI, opening them in the process connected
-  to your mail. ProtonBound never opens them there; it can save them for another program.
-- **Drafts:** writes plain text and HTML. In our tests Bridge kept only the HTML. ProtonBound lets you
-  choose.
-- **Tokens:** converts HTML to text. No quote folding found.
-
-### kingbin/proton-mcp
-
-[kingbin/proton-mcp](https://github.com/kingbin/proton-mcp) · 0 stars · TypeScript · MIT. 4 tools, macOS
-only. Shares ProtonBound's approach to scope, fencing and pinning.
-
-- **Capability:** reads only. It cannot draft or organise mail.
-- **Platforms:** ProtonBound with `permission: readonly` covers the same role on Windows, macOS and Linux.
-- **Tokens:** converts HTML to text. No quote folding found.
-
-## General servers in detail
-
-### mcp-email-server
-
-[Wh1isper/mcp-email-server](https://github.com/Wh1isper/mcp-email-server) · 471 stars · Python · BSD-3.
-The most widely used server here. Restricts who can be emailed.
-
-- **Scope:** restricts recipients, but no restriction found on which folders are read.
-- **Defaults:** organising and deleting are permitted unless turned off. ProtonBound permits neither
-  unless configured.
-- **Injection:** warns in its tool descriptions. No fence found around the text itself.
-- **Tokens:** converts HTML to text. No quote folding found.
-
-### email-mcp
-
-[codefuturist/email-mcp](https://github.com/codefuturist/email-mcp) · 190 stars · TypeScript · LGPL-3.0.
-52 tools, including scheduling, templates and alerts.
-
-- **Scope:** no folder restriction found.
-- **Sending:** enabled unless set to read-only.
-- **Injection:** no fencing found.
-- **Tokens:** converts HTML to text, and removes quotes when the agent asks. ProtonBound always folds
-  repeated quotes in conversations.
-
-### mail-mcp
-
-[tecnologicachile/mail-mcp](https://github.com/tecnologicachile/mail-mcp) · 140 stars · Rust · MIT. Also
-supports Exchange and Microsoft 365. Sending is disabled by default.
-
-- **Scope:** no folder restriction found.
-- **Injection:** sanitises HTML, which removes dangerous markup but does not stop plain text that
-  instructs the agent. No fence found.
-- **Tokens:** no Markdown conversion or quote folding found.
-
-## Not assessed
-
-Smaller Proton projects not reviewed in detail:
-[Considus/proton-bridge-mcp](https://github.com/Considus/proton-bridge-mcp),
-[legalaspro/proton-mail-mcp](https://github.com/legalaspro/proton-mail-mcp),
-[uru-sh/proton-bridge-mcp](https://github.com/uru-sh/proton-bridge-mcp) and
-[tuxity/proton-mcp](https://github.com/tuxity/proton-mcp). We found no official Proton MCP server.
+> **Note:** written by the ProtonBound project with AI assistance, from each project's public code and
+> documentation, as of January 2027. We did not run most of them. "None found" means we looked and did not
+> find it. Projects change, so verify before relying on this.
+> [Report corrections](https://github.com/dazzle-blip/code-protonbound/issues).
+>
+> Not assessed in detail: [Considus/proton-bridge-mcp](https://github.com/Considus/proton-bridge-mcp),
+> [legalaspro/proton-mail-mcp](https://github.com/legalaspro/proton-mail-mcp),
+> [uru-sh/proton-bridge-mcp](https://github.com/uru-sh/proton-bridge-mcp) and
+> [tuxity/proton-mcp](https://github.com/tuxity/proton-mcp). We found no official Proton MCP server.
