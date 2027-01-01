@@ -43,30 +43,7 @@ These can work with Bridge but are not built around it or its self-signed certif
 | [email-mcp](#email-mcp) | 190 | None found | Enabled unless set to read-only | None found |
 | [mail-mcp](#mail-mcp) | 140 | None found | Disabled by default | HTML sanitised; no fence found |
 
-## Proton Safe
-
-[fbossiere/proton-safe-mcp](https://github.com/fbossiere/proton-safe-mcp) · 9 stars · Python · MIT. Version
-2.4.2 has 14 tools, which read Proton Mail through Bridge and save drafts. It has the closest purpose to
-ProtonBound.
-
-| | ProtonBound | Proton Safe |
-|---|---|---|
-| **Readable mail** | Only the folders you list | No folder restriction found |
-| **Tools** | Only the tools you list | No per-tool list found |
-| **Bridge certificate** | Can be pinned. An impostor is then refused before the password is sent | Checking is disabled. Another program answering on Bridge's port would not be detected |
-| **Sender-written text** | Fenced wherever it appears, with forged fences neutralised | The AI is told in general terms that email is untrusted |
-| **Sending** | Your choice: disabled (default), enabled, or [deleted](configuration.md#remove-sending-completely) | No sending code |
-| **Tokens** | HTML becomes Markdown, and repeated quotes are folded | HTML becomes plain text. No quote folding found |
-| **Draft format** | Plain text, or formatted if you choose | Writes plain text and HTML. In our tests Bridge kept only the HTML |
-| **Reading attachments** | Saves the file, if enabled, for another program to open | Returns text from PDF, TXT and CSV files directly to the AI |
-| **Setup** | Guided in the terminal, pinning Bridge's certificate, with a command that checks the setup | Guided installer on Ubuntu, with a command that checks the setup |
-| **Platforms** | Windows, macOS and Linux | Linux; Windows support not yet released |
-
-**Attachments.** Proton Safe returns attachment text to the AI in one step. ProtonBound leaves attachments
-to another program by design: documents from strangers are a common way to attack software, so it never
-opens them in the process connected to your mail. Proton Safe opens PDFs in that process.
-
-## Other Proton servers
+## Proton servers in detail
 
 ### proton-mail-bridge-client
 
@@ -114,6 +91,23 @@ MIT. 10 tools, macOS only. Fences message text and removes invisible characters.
 - **Certificate:** trusts whatever answers first. ProtonBound pins a fingerprint you confirm.
 - **Tokens:** returns plain text, with HTML on request. No Markdown conversion or quote folding found.
 
+### Proton Safe
+
+[fbossiere/proton-safe-mcp](https://github.com/fbossiere/proton-safe-mcp) · 9 stars · Python · MIT. 14 tools
+that read mail and save drafts. Linux only; Windows support is not yet released.
+
+- **Scope:** no folder restriction found, and no per-tool list.
+- **Sending:** contains no sending code. ProtonBound's can be disabled (default), enabled or
+  [deleted](configuration.md#remove-sending-completely).
+- **Certificate:** checking is disabled, so another program answering on Bridge's port would not be
+  detected. ProtonBound refuses one once the certificate is pinned.
+- **Injection:** tells the AI in general terms that email is untrusted. ProtonBound fences the text itself.
+- **Attachments:** returns text from PDF, TXT and CSV files to the AI, opening them in the process connected
+  to your mail. ProtonBound never opens them there; it can save them for another program.
+- **Drafts:** writes plain text and HTML. In our tests Bridge kept only the HTML. ProtonBound lets you
+  choose.
+- **Tokens:** converts HTML to text. No quote folding found.
+
 ### kingbin/proton-mcp
 
 [kingbin/proton-mcp](https://github.com/kingbin/proton-mcp) · 0 stars · TypeScript · MIT. 4 tools, macOS
@@ -123,7 +117,7 @@ only. Shares ProtonBound's approach to scope, fencing and pinning.
 - **Platforms:** ProtonBound with `permission: readonly` covers the same role on Windows, macOS and Linux.
 - **Tokens:** converts HTML to text. No quote folding found.
 
-## General servers
+## General servers in detail
 
 ### mcp-email-server
 
