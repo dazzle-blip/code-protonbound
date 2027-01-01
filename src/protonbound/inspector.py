@@ -99,16 +99,18 @@ Commands  (same interface the MCP server exposes to the LLM)
   info                             get_workspace_info
   folders                          list_folders
   digest [--limit N] [--all]       digest  (thread list; default unread-only, limit 20)
+    [--offset N]                     --offset: skip rows already seen
     [--days N] [--no-snippets]       --all: include read threads; --no-snippets: header-only
     [--source MAILBOX]               --source: restrict to one in-scope folder/label
   thread  <thread_id>              get_thread     — folded, de-duped bodies
-  message <message_id>             get_message    — full un-folded body
+  message <message_id> [OFFSET]    get_message    — un-folded body, in parts if very long
   search  [QUERY] [options]        search_mail
     --from ADDR                      filter by sender address
     --to   ADDR                      filter by recipient / BCC
     --days N                         only mail within the last N days
     --unread                         only unread messages
     --body                           include body in search (slower)
+    --offset N                       skip rows already seen
   status                           connection + session token stats
   help / ?                         this message
   quit / exit / q                  exit the REPL
@@ -135,6 +137,7 @@ def _cmd_info(workspace: Workspace, _rest: list[str], *, raw: bool) -> None:
         "delete_enabled": mail.allow_delete,
         "local_attachments_enabled": mail.allow_local_attachments,
         "max_attachment_mb": mail.max_attachment_mb,
+        "limits": mail.size_limits,
         "bridge_cert_pinned": bool(workspace.meta.account.bridge_cert_sha256),
         "tools_allowlist": mail.tools,
     }
@@ -149,6 +152,7 @@ def _cmd_folders(client: ProtonMailClient, _rest: list[str], *, raw: bool) -> No
 def _cmd_threads(client: ProtonMailClient, rest: list[str], *, raw: bool) -> None:
     p = argparse.ArgumentParser(prog="digest", add_help=False)
     p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--offset", type=int, default=0)
     p.add_argument("--days", dest="since_days", type=int, default=None)
     p.add_argument("--source", dest="source", default=None)
     p.add_argument("--all", dest="unread_only", action="store_false")
@@ -160,6 +164,7 @@ def _cmd_threads(client: ProtonMailClient, rest: list[str], *, raw: bool) -> Non
         limit=ns.limit,
         with_snippets=ns.with_snippets,
         source=ns.source,
+        offset=ns.offset,
     )
     parts = [f"limit={ns.limit}", f"unread_only={ns.unread_only}"]
     if ns.since_days:
@@ -168,7 +173,10 @@ def _cmd_threads(client: ProtonMailClient, rest: list[str], *, raw: bool) -> Non
         parts.append(f"source={ns.source!r}")
     if not ns.with_snippets:
         parts.append("with_snippets=False")
-    _emit(f"digest({', '.join(parts)})  [{len(data)} thread(s)]", data, raw=raw)
+    if ns.offset:
+        parts.append(f"offset={ns.offset}")
+    rows = sum("notice" not in r for r in data)
+    _emit(f"digest({', '.join(parts)})  [{rows} thread(s)]", data, raw=raw)
 
 
 def _cmd_thread(client: ProtonMailClient, rest: list[str], *, raw: bool) -> None:
@@ -182,10 +190,10 @@ def _cmd_thread(client: ProtonMailClient, rest: list[str], *, raw: bool) -> None
 
 def _cmd_message(client: ProtonMailClient, rest: list[str], *, raw: bool) -> None:
     if not rest:
-        _err("usage: message <message_id>")
+        _err("usage: message <message_id> [OFFSET]")
         return
     mid = rest[0]
-    data = client.get_message(mid)
+    data = client.get_message(mid, offset=int(rest[1]) if len(rest) > 1 else 0)
     _emit(f"get_message({mid!r})", data, raw=raw)
 
 
@@ -197,6 +205,7 @@ def _cmd_search(client: ProtonMailClient, rest: list[str], *, raw: bool) -> None
     p.add_argument("--days", dest="since_days", type=int, default=None)
     p.add_argument("--unread", dest="unread_only", action="store_true")
     p.add_argument("--body",   dest="include_body", action="store_true")
+    p.add_argument("--offset", type=int, default=0)
     ns, _ = p.parse_known_args(rest)
 
     data = client.search_mail(
@@ -206,6 +215,7 @@ def _cmd_search(client: ProtonMailClient, rest: list[str], *, raw: bool) -> None
         since_days=ns.since_days,
         unread_only=ns.unread_only,
         include_body=ns.include_body,
+        offset=ns.offset,
     )
 
     parts = [f"query={ns.query!r}"]
@@ -219,7 +229,10 @@ def _cmd_search(client: ProtonMailClient, rest: list[str], *, raw: bool) -> None
         parts.append("unread_only=True")
     if ns.include_body:
         parts.append("include_body=True")
-    _emit(f"search_mail({', '.join(parts)})  [{len(data)} result(s)]", data, raw=raw)
+    if ns.offset:
+        parts.append(f"offset={ns.offset}")
+    rows = sum("notice" not in r for r in data)
+    _emit(f"search_mail({', '.join(parts)})  [{rows} result(s)]", data, raw=raw)
 
 
 def _cmd_status(client: ProtonMailClient, workspace: Workspace, *, raw: bool) -> None:

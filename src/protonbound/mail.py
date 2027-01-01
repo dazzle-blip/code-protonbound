@@ -43,8 +43,12 @@ from email.utils import (
 )
 from pathlib import Path
 
+from bs4 import BeautifulSoup
+from markdownify import MarkdownConverter
+
 from . import scope as scope_mod
 from .config import AccountConfig, MailConfig, ScopeConfig
+from .visible import remove_hidden, strip_invisible
 
 # Headers we ask the server for; enough to enforce scope and to build threads/replies.
 _HEADER_FIELDS = [
@@ -240,7 +244,7 @@ def _decode_text(value: str) -> str:
             text += chunk.decode(charset, "replace")
         except (LookupError, ValueError):
             text += chunk.decode("utf-8", "replace")
-    text = _UNSAFE_CHARS_RE.sub("", re.sub(r"\s+", " ", text))
+    text = _UNSAFE_CHARS_RE.sub("", re.sub(r"\s+", " ", strip_invisible(text)))
     return unicodedata.normalize("NFC", text).strip()
 
 
@@ -652,6 +656,7 @@ class ProtonMailClient:
         snippet_chars: int = 240,
         with_snippets: bool = True,
         source: str | None = None,
+        offset: int = 0,
     ) -> list[dict]:
         """List in-scope conversations (newest first), one compact row per thread.
 
@@ -673,8 +678,15 @@ class ProtonMailClient:
 
         Each row carries the ``mailbox`` its latest message lives in, so threads remain
         distinguishable when the scope spans more than one source.
+
+        The workspace's ``max_results`` overrides a larger ``limit``. If conversations are left
+        out, a final ``{"notice": ...}`` row says so; ``offset`` skips past those already seen.
         """
 
+        _check_offset(offset)
+        limit = min(max(limit, 0), self._mail.max_results)
+        if not 0 < snippet_chars <= _MAX_SNIPPET_CHARS:
+            snippet_chars = _MAX_SNIPPET_CHARS  # a snippet must not become a whole body
         if source is not None:
             scope_mod.assert_source_in_scope(source, self._scope)
         cutoff = (
@@ -692,7 +704,8 @@ class ProtonMailClient:
                 continue
             selected.append((thread_id, last, unread_count, len(msgs)))
         selected.sort(key=lambda s: _date_key(s[1].date), reverse=True)
-        selected = selected[:limit]
+        remaining = len(selected) - offset - limit
+        selected = selected[offset : offset + limit]
 
         rows = []
         for thread_id, last, unread_count, message_count in selected:
@@ -715,6 +728,8 @@ class ProtonMailClient:
                 row["snippet"] = _wrap_untrusted_body(snippet) if snippet else ""
             rows.append(row)
         self._issue(*(r["thread_id"] for r in rows))
+        if rows and remaining > 0:
+            rows.append(_more_notice(f"{remaining} more", offset + limit))
         return rows
 
     def get_thread(self, thread_id: str) -> dict:
@@ -724,6 +739,9 @@ class ProtonMailClient:
         thread history (see _fold_thread), so the quoted history collapses while new and
         *modified* content is preserved. Use get_message(full_body=True) for one message in
         full when the skeleton isn't enough.
+
+        Space goes to the newest messages first. Once ``max_thread_chars`` is used up, older
+        messages are still listed but without their text, and a ``body_note`` says so.
         """
 
         self._require_issued(thread_id)
@@ -732,24 +750,56 @@ class ProtonMailClient:
         if not msgs:
             raise MailError(f"Thread {thread_id!r} not found in scope")
         msgs.sort(key=lambda m: _date_key(m.date))  # oldest first, so history builds forward
-        folded = _fold_thread([self._fetch_body(m.mailbox, m.uid) for m in msgs])
+        unlisted = max(0, len(msgs) - self._mail.max_results)
+        msgs = msgs[unlisted:]
+        bodies = []
+        hidden = {}
+        for m in msgs:
+            msg = self._fetch_message(m.mailbox, m.uid)
+            body, hidden[m.mailbox, m.uid] = _extract_visible(msg) if msg is not None else ("", 0)
+            bodies.append(body)
+        folded = _fold_thread(bodies)
         messages = []
-        for header, skeleton in zip(msgs, folded, strict=True):
+        room = self._mail.max_thread_chars
+        for header, skeleton in zip(reversed(msgs), reversed(folded), strict=True):
             rendered = self._render(header)
-            rendered["body"] = _wrap_untrusted_body(skeleton) if skeleton else ""
+            shown = skeleton[: self._mail.max_body_chars]
+            if not messages:
+                shown = shown[:room]  # always show something of the newest message
+            elif len(shown) > room:
+                shown, room = "", 0  # and nothing older, so there are no gaps in the middle
+            room -= len(shown)
+            rendered["body"] = _wrap_untrusted_body(shown) if shown else ""
+            if len(shown) < len(skeleton):
+                rendered["body_note"] = (
+                    f"Cut: first {len(shown)} of {len(skeleton)} characters shown. "
+                    if shown
+                    else "Text left out to keep this conversation short. "
+                ) + "Call get_message with this id to read it."
+            rendered.update(_hidden_note(hidden[header.mailbox, header.uid]))
             messages.append(rendered)
+        messages.reverse()
         self._issue(*(m["id"] for m in messages))  # message ids now usable by by-id tools
-        return {
+        thread = {
             "thread_id": thread_id,
             "subject": fence_field(msgs[-1].subject),
             "messages": messages,
         }
+        if unlisted:
+            thread["note"] = (
+                f"{unlisted} older message(s) in this conversation are not listed. "
+                "Use search_mail to find them."
+            )
+        return thread
 
-    def get_message(self, message_id: str, full_body: bool = True) -> dict:
+    def get_message(
+        self, message_id: str, full_body: bool = True, offset: int = 0
+    ) -> dict:
         """Tier 2: a single message in full (the complete Markdown body, no thread folding).
 
         ``full_body`` defaults to true here; the folding/dedup lives in get_thread. It is
-        kept as a parameter only so callers can be explicit.
+        kept as a parameter only so callers can be explicit. A body longer than
+        ``max_body_chars`` comes in parts: ``body_note`` gives the ``offset`` of the next one.
         """
 
         self._require_issued(message_id)
@@ -758,8 +808,19 @@ class ProtonMailClient:
         header = self._require_header(mailbox, uid)
         msg = self._fetch_message(mailbox, uid)
         rendered = self._render(header)
-        body = _extract_text(msg) if msg is not None else ""
-        rendered["body"] = _wrap_untrusted_body(body) if body else ""
+        body, hidden = _extract_visible(msg) if msg is not None else ("", 0)
+        if offset and not 0 < offset < len(body):
+            raise MailError(f"offset must be between 0 and {max(0, len(body) - 1)}")
+        end = min(len(body), offset + self._mail.max_body_chars)
+        rendered["body"] = _wrap_untrusted_body(body[offset:end]) if body else ""
+        if offset or end < len(body):
+            # Kept apart from the fenced body, where a sender could forge it.
+            rendered["body_note"] = f"Showing characters {offset}-{end} of {len(body)}."
+            if end < len(body):
+                rendered["body_note"] += (
+                    f" Call get_message again with offset={end} for the next part."
+                )
+        rendered.update(_hidden_note(hidden))
         attachments = _attachment_meta(msg) if msg is not None else []
         if attachments:
             rendered["attachments"] = attachments
@@ -773,6 +834,7 @@ class ProtonMailClient:
         since_days: int | None = None,
         unread_only: bool = False,
         include_body: bool = False,
+        offset: int = 0,
     ) -> list[dict]:
         """Search in-scope mail; all filters AND together. Returns compact rows.
 
@@ -782,14 +844,21 @@ class ProtonMailClient:
         ``To`` and so is invisible to an IMAP ``TO`` search) is still found. ``query`` is a
         substring over subject/from/to (and the body when ``include_body`` is set — heavier,
         one FETCH per candidate). ``since_days`` filters on the received (server) date.
+
+        Rows are newest first, at most ``max_results`` of them. If there are more matches, a
+        final ``{"notice": ...}`` row says so; ``offset`` skips past those already seen.
         """
 
+        _check_offset(offset)
         criteria = _search_criteria(from_addr, since_days, unread_only)
         headers = self._scoped_headers(criteria or None)
+        headers.sort(key=lambda h: _date_key(h.date), reverse=True)
 
         needle = unicodedata.normalize("NFC", query).lower().strip()
         want_to = scope_mod.normalize_address(to_addr) if to_addr else None
         out = []
+        matched = 0
+        page_end = offset + self._mail.max_results
         for header in headers:
             if want_to is not None:
                 recipients = {
@@ -805,8 +874,14 @@ class ProtonMailClient:
                     parts.append(self._fetch_body(header.mailbox, header.uid))
                 if needle not in unicodedata.normalize("NFC", " ".join(parts)).lower():
                     continue
-            out.append(self._compact(header))
+            matched += 1
+            if matched > page_end:
+                break  # one match past the page is enough to know there are more
+            if matched > offset:
+                out.append(self._compact(header))
         self._issue(*(row["id"] for row in out))
+        if matched > page_end:
+            out.append(_more_notice("More", page_end))
         return out
 
     # -- public write API (read-write tier only) --------------------------------------
@@ -952,6 +1027,7 @@ class ProtonMailClient:
         )
         if attachments is None:
             attached = _carry_attachments(old, msg)
+            self._check_total_attachments(attached)
         else:
             attached = self._add_attachments(msg, attachments)
 
@@ -1231,6 +1307,14 @@ class ProtonMailClient:
                 f"{self._mail.max_attachment_mb} MB limit"
             )
 
+    def _check_total_attachments(self, attached: list[dict]) -> None:
+        total = sum(a["size"] for a in attached)
+        if total > self._mail.max_total_attachment_mb * 1024 * 1024:
+            raise MailError(
+                f"Draft not saved: its attachments come to {total} bytes, over this "
+                f"workspace's {self._mail.max_total_attachment_mb} MB total"
+            )
+
     def _add_attachments(self, msg: EmailMessage, specs: list[dict] | None) -> list[dict]:
         """Attach each spec to `msg`; return a name/size listing for the draft summary so a
         human reviewing the draft can see exactly what was attached."""
@@ -1246,6 +1330,7 @@ class ProtonMailClient:
                 filename=name,
             )
             attached.append({"name": fence_field(name), "size": len(payload)})
+            self._check_total_attachments(attached)
         return attached
 
     def _append_draft(self, msg: EmailMessage) -> str:
@@ -1307,8 +1392,8 @@ class ProtonMailClient:
             "mailbox": header.mailbox,
             "subject": fence_field(header.subject),
             "from": fence_odd_address(header.from_addr),
-            "to": [fence_odd_address(a) for a in header.to],
-            "cc": [fence_odd_address(a) for a in header.cc],
+            "to": _shown_addresses(header.to),
+            "cc": _shown_addresses(header.cc),
             "date": _clean_date(header.date),
             "starred": header.is_starred,
             "received_via_bcc": header.matched_only_via_delivery(self._scope),
@@ -1320,13 +1405,41 @@ class ProtonMailClient:
         return {
             "id": self._ids.encode(header.mailbox, header.uid),
             "from": fence_odd_address(header.from_addr),
-            "to": [fence_odd_address(a) for a in header.to],
+            "to": _shown_addresses(header.to),
             "subject": fence_field(header.subject),
             "date": _clean_date(header.date),
         }
 
 
 # -- module-level parsing helpers (pure) ----------------------------------------------
+
+
+#: Longest digest snippet, whatever the caller asks for.
+_MAX_SNIPPET_CHARS = 1000
+
+#: Most recipients or attachments listed for one message.
+_MAX_LISTED = 50
+
+
+def _check_offset(offset: int) -> None:
+    if offset < 0:
+        raise MailError("offset must be 0 or more")
+
+
+def _more_notice(count: str, next_offset: int) -> dict:
+    """The final row of a listing that was cut short."""
+
+    return {
+        "notice": f"{count} not shown. Narrow the filters, or repeat this call with "
+        f"offset={next_offset} for the next page."
+    }
+
+
+def _shown_addresses(addresses: list[str]) -> list[str]:
+    shown = [fence_odd_address(a) for a in addresses[:_MAX_LISTED]]
+    if len(addresses) > _MAX_LISTED:
+        shown.append(f"(+{len(addresses) - _MAX_LISTED} more)")
+    return shown
 
 
 _IMAP_MONTHS = (
@@ -1458,6 +1571,12 @@ def _decode_part(part) -> str:
 
 
 def _extract_text(msg) -> str:
+    return _extract_visible(msg)[0]
+
+
+def _extract_visible(msg) -> tuple[str, int]:
+    """The message's text, and how many characters were dropped because they were hidden."""
+
     if msg.is_multipart():
         plain = ""
         html = ""
@@ -1472,12 +1591,12 @@ def _extract_text(msg) -> str:
         # Prefer the HTML alternative (rendered to Markdown) so formatting is preserved;
         # fall back to the plain-text part when there is no HTML.
         if html:
-            return _html_to_markdown(html)
-        return plain
+            return _convert_html(html)
+        return strip_invisible(plain), 0
     body = _decode_part(msg)
     if msg.get_content_type() == "text/html":
-        return _html_to_markdown(body)
-    return body
+        return _convert_html(body)
+    return strip_invisible(body), 0
 
 
 _UNTRUSTED_BODY_NOTE = (
@@ -1763,28 +1882,47 @@ def _attachment_meta(msg) -> list[dict]:
                 "size": len(payload),
             }
         )
+    if len(out) > _MAX_LISTED:
+        extra = len(out) - _MAX_LISTED
+        out = [*out[:_MAX_LISTED], {"notice": f"{extra} more attachments not listed"}]
     return out
 
 
 def _html_to_markdown(html: str) -> str:
+    return _convert_html(html)[0]
+
+
+def _convert_html(html: str) -> tuple[str, int]:
     """Convert an HTML email body to Markdown, so emphasis (bold/italic/strikethrough),
     links and lists survive instead of being flattened to plain text. Preserving formatting
     also lets the thread fold (see _fold_thread) detect a *modified* quote: a bolded or
     edited line renders to different Markdown, so its hash no longer matches the original.
+
+    Text a reader could not see is removed first (see ``visible``); the second value is how
+    many characters that was.
     """
 
     if not html:
-        return ""
-    # Drop script/style content outright so CSS/JS never leaks into the Markdown.
-    html = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", html)
+        return "", 0
+    soup = BeautifulSoup(html, "html.parser")
+    hidden = remove_hidden(soup)
     try:
-        from markdownify import markdownify
-
-        text = markdownify(html, heading_style="ATX", strip=["img"])
+        text = MarkdownConverter(heading_style="ATX", strip=["img"]).convert_soup(soup)
     except Exception:  # noqa: BLE001 - crude fallback if markdownify chokes on bad markup
-        text = re.sub(r"<[^>]+>", " ", html)
+        text = soup.get_text(" ")  # from the filtered tree, so hidden text stays out
     # Collapse the blank-line runs markdownify tends to emit.
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    return re.sub(r"\n{3,}", "\n\n", strip_invisible(text)).strip(), hidden
+
+
+def _hidden_note(count: int) -> dict:
+    """Extra result field saying hidden text was removed, or nothing."""
+
+    if not count:
+        return {}
+    return {
+        "hidden_text_note": f"Removed {count} characters that are invisible in the original "
+        "email. Newsletters often hide preview text this way; in a personal email it is unusual."
+    }
 
 
 def _appended_uid(resp) -> str | None:

@@ -34,8 +34,13 @@ jobs:
       - name: Install dependencies (hash-locked)
         run: uv sync --locked
 
+      # Audit the locked packages. A bare `uvx pip-audit` checks uvx's own throwaway
+      # environment, so it passes whatever uv.lock contains.
+      - name: Export locked dependencies
+        run: uv export --quiet --locked --no-emit-project --output-file audit-requirements.txt
+
       - name: Dependency security audit
-        run: uvx pip-audit
+        run: uvx pip-audit --disable-pip --require-hashes -r audit-requirements.txt
 
       - name: Run unit tests
         run: uv run pytest

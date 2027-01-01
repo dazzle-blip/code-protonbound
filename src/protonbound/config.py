@@ -146,6 +146,13 @@ class MailConfig(BaseModel):
     allow_local_attachments: bool = False
     # Per-attachment size ceiling in megabytes (Proton's own message limit is ~25 MB total).
     max_attachment_mb: int = Field(default=25, gt=0)
+    # Ceiling on all of one draft's attachments together.
+    max_total_attachment_mb: int = Field(default=25, gt=0)
+    # How much mail one tool call may put in front of the model. Anything held back is always
+    # reported in the result, and stays reachable through `offset` or get_message.
+    max_body_chars: int = Field(default=20_000, gt=0)  # one message body
+    max_thread_chars: int = Field(default=60_000, gt=0)  # all bodies in one get_thread
+    max_results: int = Field(default=50, gt=0)  # rows per listing, messages per thread
     # Enable outbound SMTP send via Bridge. Off by default: when False, smtplib is never
     # imported and the send tool is never registered, so the agent is structurally blind to
     # any send capability. Set True only in workspaces where human-supervised sending is
@@ -173,6 +180,17 @@ class MailConfig(BaseModel):
     # TOOL_GATES): the list *narrows* what the permission tier + allow_* flags permit, it never
     # grants a capability. So the live surface is always (tier/flag-permitted) ∩ (this list).
     tools: list[str] = Field(default_factory=list)
+
+    @property
+    def size_limits(self) -> dict[str, int]:
+        """The ceilings worth telling the model about (see get_workspace_info)."""
+
+        return {
+            "max_body_chars": self.max_body_chars,
+            "max_thread_chars": self.max_thread_chars,
+            "max_results": self.max_results,
+            "max_total_attachment_mb": self.max_total_attachment_mb,
+        }
 
     @field_validator("send_to", mode="before")
     @classmethod

@@ -151,7 +151,7 @@ leak. Kill the process and no message data is left behind it. If you need cachin
 belongs in Bridge.
 
 **HTML → Markdown — for security and token economy.** Message bodies are converted to
-Markdown rather than passed as raw HTML. That strips active/structural HTML the model
+Markdown rather than passed as raw HTML, after removing common kinds of hidden text. That strips active/structural HTML the model
 doesn't need and **cuts the token count** sent to the LLM — cheaper, and a smaller
 surface for content-borne tricks.
 
@@ -221,7 +221,7 @@ readable to be imported in the first place — so test any such setup before rel
 
 ## Getting started
 
-**Prerequisites:** Proton Bridge running and signed in, plus Python 3.11+ and
+**Prerequisites:** Proton Bridge running and signed in, plus Python 3.11.5+ and
 [uv](https://docs.astral.sh/uv/).
 
 ```bash

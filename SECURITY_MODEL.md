@@ -115,6 +115,19 @@ headers are forgeable, so text a sender wrote themselves is never dropped for ma
 message: a spoofed email cannot erase words from a genuine one.
 *Where:* `src/protonbound/mail.py` (`_wrap_untrusted_body`, `_fold_thread`, `fence_field`, `fence_odd_address`, `_clean_date`); `tests/test_untrusted_fields.py`; `delete_message` description in `server.py`.
 
+One tool call can show only so much mail (`max_body_chars`, `max_thread_chars`, `max_results`), so
+a huge email or a flood of them cannot crowd out the user's instructions in a single result. The
+model cannot raise these limits. Cuts are always reported, in a field outside the fenced body where
+a sender cannot forge it, and the rest stays readable in further calls.
+*Where:* `src/protonbound/mail.py` (`digest`, `get_thread`, `get_message`, `search_mail`); `tests/test_size_limits.py`.
+
+Text a person could not see in the original is removed before the model gets it: hiding styles
+(inline or in a `<style>` block), unreadably small or off-screen text, text the colour of its
+background, page titles and link tooltips, and invisible Unicode characters. `hidden_text_note`
+reports how much was removed from a message's HTML. This is a filter for common tricks, not a browser: it errs towards
+keeping text, so some hidden text can still get through and the fence remains the main defence.
+*Where:* `src/protonbound/visible.py`; `tests/test_hidden_text.py`.
+
 ### 6. Protocol injection is blocked
 Model- and config-supplied strings that reach IMAP are escaped and **reject CR/LF**: mailbox
 names (`_quote_mailbox`), the `from_addr` search term, and the numeric-UID check. So a value
@@ -131,7 +144,8 @@ Every fetch uses IMAP `BODY.PEEK[...]`, so reading does not clear the unread fla
 The MCP schema exposes mail tools only — no `exec`/`eval`, shell, or directory-navigation
 tools. Outgoing attachments default to **re-attaching files already on in-scope mail**;
 reading an arbitrary **local file** is an explicit opt-in (`allow_local_attachments`) with a
-size cap (`max_attachment_mb`).
+size cap (`max_attachment_mb`). All of a draft's attachments together are capped too
+(`max_total_attachment_mb`).
 *Where:* `src/protonbound/server.py` tool list; `mail.py` (`_resolve_attachment`).
 
 ### 9. Secrets stay out of the repo, and the Bridge channel can be cert-pinned
@@ -190,6 +204,7 @@ ProtonBound deliberately does **not** defend against these:
 | `send_to` | with `allow_smtp`, `send_draft` refuses unless every To/Cc/Bcc address matches this list (addresses, `@domain`, `@*.domain`); unset allows any recipient |
 | `allow_delete` | adds `delete_message` (move to Trash) |
 | `allow_local_attachments` | lets drafts read arbitrary local files (size-capped) |
+| `max_body_chars`, `max_thread_chars`, `max_results` | bound how much mail one tool call shows the model (defaults 20,000 / 60,000 / 50) |
 | `require_starred` | narrows scope to starred messages only |
 | `scope.addresses` | narrows read scope to mail involving those addresses (incl. BCC); with `allow_smtp`, also restricts the send-from identity to those addresses |
 | `signature` | code appends this fixed text below drafts/sends when the tool's `append_signature` flag is set; the model never authors it |

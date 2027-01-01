@@ -81,6 +81,15 @@ mail:
 
   # Per-attachment size ceiling, in megabytes (Proton's own message limit is ~25 MB total).
   max_attachment_mb: 25
+  # Ceiling on all of one draft's attachments together.
+  max_total_attachment_mb: 25
+
+  # How much mail one tool call may show the model, so a huge email or a broad search can't
+  # flood its context. All optional; these are the defaults. Anything held back is reported in
+  # the result and can still be read in further calls. Your mail itself is never changed.
+  max_body_chars: 20000      # one email's text (roughly 3,000-4,000 words)
+  max_thread_chars: 60000    # all the text in one conversation; newest emails come first
+  max_results: 50            # rows per search or digest, and emails listed per conversation
 
   # Optional workspace signature (plain text). When set, the draft/send tools append it below
   # the message under the standard "-- " delimiter. It is added VERBATIM by code — the model

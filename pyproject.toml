@@ -3,13 +3,16 @@ name = "protonbound"
 version = "0.1.0"
 description = "A lightweight MCP server exposing a scoped, read-and-draft-only view into Proton Mail via Proton Bridge."
 readme = "README.md"
-requires-python = ">=3.11"
+# 3.11.5 is the oldest Python that patched releases of soupsieve (via markdownify) support.
+requires-python = ">=3.11.5"
 dependencies = [
-    "mcp[cli]>=1.2.0",
+    # 2.x renames FastMCP and changes other APIs; the server needs porting before this is lifted.
+    "mcp[cli]>=1.2.0,<2",
     "pydantic>=2.5",
     "pyyaml>=6.0",
     "keyring>=24",
     "markdownify>=0.13",
+    "beautifulsoup4>=4.12",
 ]
 
 [project.scripts]

@@ -16,7 +16,7 @@ model in [`SECURITY_MODEL.md`](SECURITY_MODEL.md).
 1. **Proton Bridge** installed, running, and signed in. Add your account and note the
    per-account **IMAP username** and **Bridge password** (Bridge → account → *Mailbox
    configuration*). This is the Bridge password, **not** your Proton login password.
-2. **Python 3.11+** and [**uv**](https://docs.astral.sh/uv/).
+2. **Python 3.11.5+** and [**uv**](https://docs.astral.sh/uv/).
 
 ## 2. Install
 
@@ -47,7 +47,7 @@ pytest
 protonbound --workspace workspaces/my-clients.yaml   # after configuring (see below)
 ```
 
-Requires a real Python 3.11+ on `PATH` (the Microsoft Store stub won't work).
+Requires a real Python 3.11.5+ on `PATH` (the Microsoft Store stub won't work).
 </details>
 
 ## 3. Configure a workspace
@@ -185,6 +185,21 @@ is always `(tier/flag-permitted) ∩ (tools list)`: the capability gates still a
 the list picks which permitted tools the model actually sees. The committed
 `workspaces/example-clients.yaml` lists the full read + draft/housekeeping surface as a
 starting point — trim it to expose less.
+
+### Limiting how much mail the agent sees at once
+
+These are optional; the values shown are the defaults:
+
+```yaml
+mail:
+  max_body_chars: 20000        # one email's text
+  max_thread_chars: 60000      # all the text in one conversation
+  max_results: 50              # rows per search or digest, emails listed per conversation
+  max_total_attachment_mb: 25  # all attachments on one draft
+```
+
+The agent is always told when something was left out, and can fetch the rest in further calls, but
+it cannot raise the limits. Your mail is never changed. Restart the server after changing them.
 
 ## 7. Enabling outbound SMTP (opt-in)
 
