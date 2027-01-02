@@ -1,32 +1,40 @@
 # ProtonBound
 
-**A deny-by-default, draft-first MCP server for Proton Mail.**
+**Deny-by-default Proton Mail access for AI agents.**
 
-ProtonBound gives an AI agent a restricted view of a Proton Mail mailbox through
-[Proton Mail Bridge](https://proton.me/mail/bridge). The agent can reach only the folders, labels and
-tools you list. Everything else is refused in code, not discouraged by prompting.
+You decide what the agent sees and what it can do. ProtonBound refuses everything else.
 
-**It cannot send email by default.** The send tool does not exist and the sending code is never loaded.
-Delete one file, `src/protonbound/smtp.py`, and ProtonBound
-[contains no code that can send](docs/configuration.md#remove-sending-completely), whatever its
-settings say.
+- **It sees only the folders you list.** The rest of your mailbox is out of reach.
+- **It has only the tools you name.** None are on by default.
+- **It cannot send email.** Sending is off until you turn it on.
+- **Sending can be deleted.** Remove `smtp.py` and
+  [no sending code remains](docs/configuration.md#remove-sending-completely).
+- **It cannot permanently delete received mail.** There is no tool for it.
+- **Every email is hostile.** Sender-written text is fenced as untrusted. Common hidden text is stripped.
+- **Your mail is not stored.** No database. No index. No cache.
+- **Fewer tokens.** HTML becomes Markdown. Repeated quotes are folded.
+
+**Enforced in code. Not by prompting.**
+
+ProtonBound is an MCP server. It runs on your computer and connects to Proton Mail through
+[Proton Mail Bridge](https://proton.me/mail/bridge). The agent reads, searches and drafts. You review and
+send.
 
 **[Getting started](GETTING_STARTED.md)** · [Security model](SECURITY_MODEL.md) ·
 [Settings](docs/configuration.md) · [Comparison](docs/comparison.md)
 
 ## Why this project
 
-**An AI agent that reads your mail is an attack surface.** Every subject, sender name and message body
-is text an outsider chose. A malicious email can instruct the agent to misuse whatever tools it holds.
-This is indirect prompt injection, and no current model resists it reliably.
+**An agent that reads your mail is an attack surface.** Anyone can email you. Anything they write reaches
+your agent. One malicious message can turn the agent's tools against you. This is indirect prompt
+injection, and no current model resists it reliably.
 
-ProtonBound does not trust the model. It assumes the agent will be hijacked and limits what a hijacked
-agent can do. In the default configuration it cannot send, cannot see beyond its scope, and cannot
-permanently delete received mail.
+**ProtonBound does not trust the model.** It bounds what a fully hijacked agent can do. In the default
+setup, the worst it can do through ProtonBound is write a bad draft. You delete it.
 
-**Proton's posture, carried into the AI layer.** Proton is built on encryption, privacy by default and
-minimal trust. Connecting an AI to that mailbox should not quietly undo it. ProtonBound keeps no copy
-of your mail, stores no password in its files, and exposes only what you configure.
+**Proton's posture, carried into the AI layer.** Encryption. Privacy by default. Minimal trust. An AI
+bridge must not undo them. ProtonBound keeps no copy of your mail, writes no password to its files and
+exposes only what you configure.
 
 ## Security posture
 
@@ -40,6 +48,7 @@ of your mail, stores no password in its files, and exposes only what you configu
 | **Message ids** | Opaque and valid for one session. Guessed or altered ids are rejected before Bridge is contacted |
 | **Bridge identity** | Bridge's certificate can be pinned, and must be if Bridge is on another computer. A mismatch stops the connection before the password is sent |
 | **Attachments** | Contents are never returned to the agent. Saving to disk is off by default, restricted by type and checked |
+| **Data minimisation** | HTML markup, hidden text and repeated quotes are dropped, and result sizes are limited. Less of your mail reaches the AI provider, at lower token cost |
 | **Data at rest** | No database, index or cache of your mail |
 
 The [security model](SECURITY_MODEL.md) sets out the threat model, where each control is implemented,
