@@ -1,27 +1,47 @@
 # ProtonBound
 
+[![Tests](https://github.com/dazzle-blip/code-protonbound/actions/workflows/ci.yml/badge.svg)](docs/testing.md)
+
 **Deny-by-default Proton Mail access for AI agents.**
 
-You decide what the agent sees and what it can do. ProtonBound refuses everything else.
+ProtonBound is an MCP server that connects Claude, Cursor and other AI apps to Proton Mail through
+[Proton Mail Bridge](https://proton.me/mail/bridge). Make it read-only, or let the AI write drafts that you
+review and send. You set the limits, and code enforces them, not prompts.
 
-- **It sees only the folders you list.** The rest of your mailbox is out of reach.
-- **It has only the tools you name.** None are on by default.
-- **It cannot send email.** Sending is off until you turn it on.
-- **Sending can be deleted.** Remove `smtp.py` and
-  [no sending code remains](docs/configuration.md#remove-sending-completely).
-- **It cannot permanently delete received mail.** There is no tool for it.
-- **Every email is hostile.** Sender-written text is fenced as untrusted. Common hidden text is stripped.
-- **Your mail is not stored.** No database. No index. No cache.
-- **Fewer tokens.** HTML becomes Markdown. Repeated quotes are folded.
-
-**Enforced in code. Not by prompting.**
-
-ProtonBound is an MCP server. It runs on your computer and connects to Proton Mail through
-[Proton Mail Bridge](https://proton.me/mail/bridge). The agent reads, searches and drafts. You review and
-send.
-
-**[Getting started](GETTING_STARTED.md)** · [Security model](SECURITY_MODEL.md) ·
+**[Get started](GETTING_STARTED.md)** · [Security model](SECURITY_MODEL.md) ·
 [Settings](docs/configuration.md) · [Comparison](docs/comparison.md)
+
+### You choose what the AI sees
+
+- **Only the folders and labels you list**, or your whole mailbox if you prefer.
+- **Narrow it further** to starred mail, certain addresses, or a date range.
+- **Keep work and personal mail apart.** An AI connected to one workspace cannot reach another's mail.
+
+### You choose what it can do
+
+- **Read only:** search, read and summarise, without marking anything as read.
+- **Draft only:** it writes replies and new emails, and prepares forwards. You review and send them in Proton Mail.
+- **Organise:** mark, star, label and move emails, up to 25 at a time. You can also let it file mail into
+  folders it cannot read.
+- **Send:** off by default. Turn it on, and you can limit who it may send to.
+- **Never send:** [delete one file, `smtp.py`](docs/configuration.md#remove-sending-completely), and
+  ProtonBound has no code that can send email, whatever its settings say.
+
+### Protection built in
+
+- **Denied by default.** A tool you have not listed is never offered to the AI.
+- **Every email is treated as hostile.** Text from senders is marked as untrusted, and common hidden text is
+  removed.
+- **No permanent deletion of received mail.** There is no tool for it.
+- **Checks that it is really talking to Bridge** before sending your password.
+- **Records what the AI did.** Every tool call is logged, without what your emails say.
+
+### Fewer copies of your mail
+
+- **No second copy.** Bridge already keeps one on your computer, and ProtonBound reads from that. It adds no
+  database, index or cache of its own. Attachments are saved only if you allow it.
+- **Less goes to your AI's provider.** Repeated quotes, HTML and hidden text are dropped, which also uses
+  fewer tokens.
 
 ## Why this project
 
@@ -29,44 +49,35 @@ send.
 your agent. One malicious message can turn the agent's tools against you. This is indirect prompt
 injection, and no current model resists it reliably.
 
-**ProtonBound does not trust the model.** It bounds what a fully hijacked agent can do. In the default
-setup, the worst it can do through ProtonBound is write a bad draft. You delete it.
+**ProtonBound does not trust the model.** It limits what a hijacked agent can do to your mailbox: only the
+folders you list, only the tools you name, and no sending unless you turn it on. It cannot stop an agent
+from misleading you, or from leaking mail it has read through its other tools.
+
+**Use it with an AI app that cannot run commands or edit your files.** ProtonBound limits what an AI does
+through ProtonBound. It does not protect your mail from an AI that can also run commands as you, such as a
+coding assistant. That AI could change ProtonBound's code or settings, or read the Bridge password and connect
+to your mail directly. Reading email also gives a malicious sender a way to try to influence it.
 
 **Proton's posture, carried into the AI layer.** Encryption. Privacy by default. Minimal trust. An AI
-bridge must not undo them. ProtonBound keeps no copy of your mail, writes no password to its files and
-exposes only what you configure.
+bridge must not undo them. ProtonBound reads from the copy Bridge already keeps instead of making another,
+writes no password to its files and exposes only what you configure.
 
-## Security posture
+The [security model](SECURITY_MODEL.md) sets out how each control is enforced and where to find it in the
+code, and [what ProtonBound does not protect against](SECURITY_MODEL.md#what-it-does-not-protect-against).
 
-| Control | How it is enforced |
+## What is on by default
+
+| | Default |
 |---|---|
-| **Scope** | Deny by default. Only listed folders and labels are readable, optionally narrowed to starred mail or named addresses. Checked on every operation |
-| **Tools** | Deny by default. An unlisted tool is not offered to the agent and cannot be called |
-| **Sending** | Off. Once enabled, the agent can send only a saved draft, and `send_to` can restrict the recipients |
-| **Isolation** | One workspace per process. An agent connected to one workspace cannot reach another's mail |
-| **Untrusted content** | Sender-written text is fenced as untrusted. Attempts to forge the fence are neutralised, and common hidden text is removed |
-| **Message ids** | Opaque and valid for one session. Guessed or altered ids are rejected before Bridge is contacted |
-| **Bridge identity** | Bridge's certificate can be pinned, and must be if Bridge is on another computer. A mismatch stops the connection before the password is sent |
-| **Attachments** | Contents are never returned to the agent. Saving to disk is off by default, restricted by type and checked |
-| **Data minimisation** | HTML markup, hidden text and repeated quotes are dropped, and result sizes are limited. Less of your mail reaches the AI provider, at lower token cost |
-| **Data at rest** | No database, index or cache of your mail |
-
-The [security model](SECURITY_MODEL.md) sets out the threat model, where each control is implemented,
-and [what ProtonBound does not protect against](SECURITY_MODEL.md#what-it-does-not-protect-against).
-
-## Capabilities
-
-| Capability | Default |
-|---|---|
-| Read and search mail within scope, without marking it as read | Requires listing the tools |
-| Save and edit drafts for your review | Requires `read-write` |
-| Mark, star, move and label within scope | Requires `read-write` |
-| Move mail to Trash | Off |
-| Save attachments to disk | Off |
-| Attach files from your computer | Off |
-| Send a saved draft | Off, and removable |
-| Permanently delete received mail | Not implemented |
-| Contacts, calendar, Drive, Pass | Not implemented |
+| Any folder, label or tool | Off until you list it |
+| Saving drafts, forwarding as a draft, organising mail | Off. Needs `read-write` |
+| Moving mail to Trash | Off |
+| Saving attachments, or attaching files from your computer | Off |
+| Sending a saved draft | Off, and removable |
+| Checking Bridge's certificate | Always on |
+| Audit log | On |
+| Permanently deleting received mail | Not possible |
+| Contacts, calendar, Drive, Pass | Not supported |
 
 ## Data flow
 
@@ -103,11 +114,13 @@ sending. Full instructions: **[Getting started](GETTING_STARTED.md)**.
 | Page | Contents |
 |---|---|
 | [Getting started](GETTING_STARTED.md) | Installation, first workspace and verification |
+| [Setting up by hand](docs/manual-setup.md) | Writing the workspace file, and installing with pip |
 | [AI applications](docs/clients.md) | Claude Desktop, Claude Code, Cursor and VS Code |
 | [Settings](docs/configuration.md) | Scope, tools, sending, certificates, attachments and limits |
 | [Tools](docs/tools.md) | Every tool and the permission it requires |
 | [Troubleshooting](docs/troubleshooting.md) | Error messages and their causes |
 | [Security model](SECURITY_MODEL.md) | Threat model, enforced controls and limits |
+| [How it is tested](docs/testing.md) | Each promise and its tests, and what is not tested |
 | [Reporting a vulnerability](SECURITY.md) | Private disclosure |
 | [Comparison](docs/comparison.md) | ProtonBound against other email MCP servers |
 | [Development](docs/development.md) | Tests, inspection and design decisions |
@@ -115,7 +128,7 @@ sending. Full instructions: **[Getting started](GETTING_STARTED.md)**.
 
 ## Status
 
-Version 0.2. No licence has been chosen yet.
+Version 0.3. No licence has been chosen yet.
 
 ProtonBound is an independent project, not affiliated with or endorsed by Proton AG. "Proton" and
 "Proton Mail" are trademarks of their owner. Proton's [terms](https://proton.me/legal/terms) (section

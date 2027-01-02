@@ -15,17 +15,36 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import sys
+from datetime import date
 from enum import Enum
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 #: A workspace name flows into the MCP server id ``protonbound-<name>`` and the tool-name
 #: prefix ``mcp__protonbound-<name>__<tool>``. Those break on spaces and punctuation, so the
 #: name must be a conservative slug: start alphanumeric, then alphanumerics / ``-`` / ``_``.
 _SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+#: Decides which audit logs are available and used by default.
+_PLATFORM = sys.platform
+#: Where Linux's journal takes entries. Missing in most containers.
+JOURNAL = Path("/run/systemd/journal/socket")
+
+#: What ``move_to`` may name. Leaves out Trash, Spam, Drafts and Sent, which have their own rules.
+_MOVE_TO_RE = re.compile(r"INBOX|Archive|(?:Folders|Labels)/(?:\S|\S.*\S)")
+#: Mailboxes that show mail from every folder, so nothing filed elsewhere would be out of reach.
+_SHOWS_EVERYTHING = ("All Mail", "Starred")
 
 #: A ``send_to`` entry: ``user@domain``, ``@domain`` or ``@*.domain`` (subdomains only).
 _SEND_TO_RE = re.compile(
@@ -54,10 +73,10 @@ class AccountConfig(BaseModel):
     # whichever workspace alias the original was addressed to (see ProtonMailClient).
     from_address: str | None = None
     # Pin Proton Bridge's TLS certificate by SHA-256 fingerprint (hex, colons
-    # optional). When set, the server refuses to connect — before sending credentials — if
-    # Bridge presents a different cert, defeating local TLS interception. Capture it with
-    # `protonbound --show-cert --workspace <file>`. Optional for a Bridge on this computer,
-    # required for one on another (see unpinned_remote_error).
+    # optional). The server refuses to connect — before sending credentials — if Bridge
+    # presents a different cert, or if this is unset (see unpinned_error). It stays optional
+    # here because `protonbound --show-cert --workspace <file>`, which captures it, has to
+    # load the file first.
     bridge_cert_sha256: str | None = None
 
     @field_validator("bridge_cert_sha256")
@@ -86,18 +105,19 @@ def is_this_computer(host: str) -> bool:
         return False
 
 
-def unpinned_remote_error(host: str, pin: str | None) -> str | None:
-    """Why this Bridge must not be connected to, or None if it may be.
+def unpinned_error(pin: str | None) -> str | None:
+    """Why Bridge must not be connected to, or None if it may be.
 
-    Bridge's certificate is self-signed, so over a network only a pin shows that the answer
-    came from Bridge and not from someone collecting its password.
+    Bridge's certificate is self-signed, so only a pin shows that the answer came from Bridge
+    and not from another program, here or on the network, collecting its password.
     """
 
-    if pin or is_this_computer(host):
+    if pin:
         return None
     return (
-        f"Proton Bridge at {host!r} is on another computer, so its certificate must be pinned: "
-        "set account.bridge_cert_sha256 (see `protonbound --show-cert`). Nothing was sent to it."
+        "Bridge was not contacted, because its certificate is not pinned in the workspace file. "
+        "The user needs to run `protonbound --show-cert --workspace <file>` with Bridge running, "
+        "add the bridge_cert_sha256 line it prints under 'account:', and restart ProtonBound"
     )
 
 
@@ -113,6 +133,39 @@ class ScopeConfig(BaseModel):
     require_starred: bool = False
     # Optional address allow-list, ANDed with sources. Empty => sources alone gate.
     addresses: list[str] = Field(default_factory=list)
+    # Optional limits on when mail arrived, ANDed with the rest: on or after `since`, and before
+    # `before` (midnight on this computer), or within the last `max_age_days`.
+    since: date | None = None
+    before: date | None = None
+    max_age_days: int | None = Field(default=None, strict=True, gt=0, le=36_500)
+
+    @property
+    def limits_dates(self) -> bool:
+        return any(v is not None for v in (self.since, self.before, self.max_age_days))
+
+    @field_validator("since", "before", "max_age_days", mode="before")
+    @classmethod
+    def _date_limit_given(cls, value: object, info: ValidationInfo) -> object:
+        # Runs only when the key is present, where blank must not quietly mean "no limit".
+        if value is None:
+            raise ValueError(f"{info.field_name} is present but blank; set it or remove the key")
+        if info.field_name != "max_age_days" and not isinstance(value, date | str):
+            raise ValueError(f"{info.field_name} must be a date such as 2026-01-31")
+        return value
+
+    @model_validator(mode="after")
+    def _possible_dates(self) -> ScopeConfig:
+        for name in ("since", "before"):
+            value = getattr(self, name)
+            if value and not 1971 <= value.year <= 2999:  # Windows can't convert all others
+                raise ValueError(
+                    f"{name}: {value} must be from 1971 to 2999. For no limit, remove the key"
+                )
+            if value and self.max_age_days:
+                raise ValueError(f"max_age_days can't be combined with {name}; use one or the other")
+        if self.since and self.before and self.since >= self.before:
+            raise ValueError("since must be earlier than before, or no mail could match")
+        return self
 
     @field_validator("sources")
     @classmethod
@@ -152,6 +205,7 @@ TOOL_GATES: dict[str, str] = {
     "search_mail": "read",
     "save_attachment": "save",
     "draft_reply": "write",
+    "draft_forward": "write",
     "save_draft": "write",
     "update_draft": "write",
     "set_read": "write",
@@ -188,18 +242,59 @@ class SaveAttachments(BaseModel):
         return str(path)
 
 
+def _has_system_log() -> bool:
+    return _PLATFORM != "darwin" and (_PLATFORM == "win32" or JOURNAL.exists())
+
+
+class AuditLog(BaseModel):
+    """Where tool calls are recorded (see :mod:`protonbound.audit`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The Windows Event Log or the Linux journal: erased only with administrator rights, but the
+    # system decides how long entries last. Not offered on macOS, where it is untested.
+    system: bool = Field(default_factory=_has_system_log)
+    # This workspace's own files, kept for 90 days: true for the usual folder, or a full path.
+    # On by default only where there is no system log.
+    local: bool | str = Field(default_factory=lambda: not _has_system_log())
+    # When the log can't be written: false carries on with a warning; true allows only reading.
+    read_only_if_log_fails: bool = False
+
+    @model_validator(mode="after")
+    def _usable(self) -> AuditLog:
+        if isinstance(self.local, str) and not Path(self.local).expanduser().is_absolute():
+            raise ValueError("audit_log.local must be true, false or a full path")
+        if self.system and _PLATFORM == "darwin":
+            raise ValueError("audit_log.system is not available on macOS; use 'local: true'")
+        if self.read_only_if_log_fails:
+            if not (self.system or self.local):
+                raise ValueError("audit_log.read_only_if_log_fails needs a log to be turned on")
+            if not self.local and _PLATFORM != "win32":
+                raise ValueError(
+                    "audit_log.read_only_if_log_fails also needs 'local: true' on this system, "
+                    "because its journal does not confirm that an entry was saved"
+                )
+        return self
+
+
 class MailConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     permission: Permission
     scope: ScopeConfig
     write_targets: WriteTargets = Field(default_factory=WriteTargets)
+    # Folders and labels mail can be filed into but that are never opened, so what is in them can't
+    # be read, changed or taken out again. Folders in scope.sources can always be moved into.
+    move_to: list[str] = Field(default_factory=list)
     # Whether delete_message is offered (moves to write_targets.trash).
     allow_delete: bool = False
     # Whether drafts may attach arbitrary *local files* by path. Off by default: re-attaching
     # a file already on in-scope mail is always allowed, but reading the local filesystem is
     # an extra surface the workspace owner must deliberately opt into.
     allow_local_attachments: bool = False
+    # Optional: the only folders (and their subfolders) those files may come from. Unset => any
+    # file on this computer. Ignored while allow_local_attachments is false.
+    local_attachment_folders: list[str] | None = None
     # Lets save_attachment copy attachments to a folder on this computer, for other tools to
     # read. Unset => the tool can't be enabled and no mail content is ever written to disk.
     save_attachments: SaveAttachments | None = None
@@ -236,6 +331,8 @@ class MailConfig(BaseModel):
     # write (tone, sign-off, CC policy) — *when* to use the workspace belongs in ``description``.
     # Unset => no voice line is added.
     voice: str | None = None
+    # Records every tool call, never what the mail says. `false` turns it off.
+    audit_log: AuditLog = Field(default_factory=AuditLog)
     # Explicit allow-list of the exact tools to expose to the model. DENY-FIRST: the surface is
     # exactly the tools named here and nothing else — not even get_workspace_info unless listed.
     # The default is an empty list, so a workspace that names no tools exposes none (the safe
@@ -254,6 +351,47 @@ class MailConfig(BaseModel):
             "max_results": self.max_results,
             "max_total_attachment_mb": self.max_total_attachment_mb,
         }
+
+    @field_validator("audit_log", mode="before")
+    @classmethod
+    def _audit_log_switch(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("audit_log is present but blank; use false to turn it off")
+        if value is False:
+            return {"system": False, "local": False}
+        return {} if value is True else value
+
+    @field_validator("move_to", mode="before")
+    @classmethod
+    def _move_to_not_blank(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("move_to is present but blank; list a folder or remove the key")
+        return value
+
+    @model_validator(mode="after")
+    def _usable_move_to(self) -> MailConfig:
+        taken = {s.casefold() for s in self.scope.sources}
+        targets = {t.casefold() for t in (self.write_targets.drafts, self.write_targets.trash) if t}
+        for name in self.move_to:
+            if not _MOVE_TO_RE.fullmatch(name):
+                raise ValueError(
+                    f"move_to: {name!r} must be INBOX, Archive, or a name starting with 'Folders/' "
+                    "or 'Labels/'"
+                )
+            if name.casefold() in taken:
+                raise ValueError(
+                    f"move_to: {name!r} is also in scope.sources. Mail can already be moved there; "
+                    "list it in only one, depending on whether it may be read"
+                )
+            if name.casefold() in targets:
+                raise ValueError(f"move_to: {name!r} is also set under write_targets")
+        for name in _SHOWS_EVERYTHING:
+            if self.move_to and name.casefold() in taken:
+                raise ValueError(
+                    f"move_to can't be used with {name!r} in scope.sources, which would still show "
+                    "mail after it was filed"
+                )
+        return self
 
     @field_validator("send_to", mode="before")
     @classmethod
@@ -277,6 +415,20 @@ class MailConfig(BaseModel):
                     f"send_to entry {entry!r} must be 'user@domain', '@domain' or '@*.domain'"
                 )
         return entries
+
+    @model_validator(mode="after")
+    def _usable_attachment_folders(self) -> MailConfig:
+        if self.allow_local_attachments and "local_attachment_folders" in self.model_fields_set:
+            folders = self.local_attachment_folders
+            if not folders:  # blank must not quietly mean "anywhere"
+                raise ValueError(
+                    "local_attachment_folders is present but empty; list at least one folder, or "
+                    "remove the key to allow files from anywhere on this computer"
+                )
+            for folder in folders:
+                if not Path(folder).expanduser().is_absolute():
+                    raise ValueError(f"local_attachment_folders: {folder!r} must be a full path")
+        return self
 
     @model_validator(mode="after")
     def _require_targets(self) -> MailConfig:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import email
 import hashlib
+from datetime import datetime
 
 import pytest
 
@@ -143,8 +144,11 @@ class _FakeIMAP:
             elif key == "UNSEEN":
                 ok = ok and "\\Seen" not in m["flags"]
                 i += 1
-            elif key == "SINCE":
-                i += 2  # date filtering is not modelled in the fake
+            elif key in ("SINCE", "BEFORE"):  # only for messages given an arrival date
+                if received := m.get("received"):
+                    day = datetime.strptime(crit[i + 1], "%d-%b-%Y").date()
+                    ok = ok and (received.date() < day) == (key == "BEFORE")
+                i += 2
             else:  # ALL and anything else
                 i += 1
         return ok
@@ -153,7 +157,7 @@ class _FakeIMAP:
         cmd = command.upper()
         if cmd == "SEARCH":
             # args[0] is the charset (None); the rest are criteria tokens. We honour FROM
-            # (substring) and UNSEEN; SINCE (date) is treated as a no-op match in the fake.
+            # (substring), UNSEEN, and SINCE/BEFORE for messages with a "received" date.
             crit = [a for a in args if a is not None]
             uids = " ".join(m["uid"] for m in self._msgs() if self._matches(m, crit))
             return ("OK", [uids.encode()])
@@ -163,8 +167,10 @@ class _FakeIMAP:
             for m in self._msgs():
                 if m["uid"] in want:
                     flags = " ".join(sorted(m["flags"]))
+                    arrived = m.get("received")
+                    arrived = f'INTERNALDATE "{arrived:%d-%b-%Y %H:%M:%S %z}" ' if arrived else ""
                     meta = (
-                        f"1 (UID {m['uid']} FLAGS ({flags}) "
+                        f"1 (UID {m['uid']} FLAGS ({flags}) {arrived}"
                         f"BODY[] {{{len(m['raw'])}}}"
                     ).encode()
                     raw = _as_bridge_serves(m["raw"], self.selected, m["uid"])
@@ -861,13 +867,17 @@ def test_stale_connection_is_rebuilt(monkeypatch):
     class Conn(_FakeIMAP):
         def __init__(self, host=None, port=None):
             super().__init__({})
+            self.sock = _TLSSock(b"cert")
             built.append(self)
 
+    monkeypatch.setattr(mailmod, "_tune_socket", lambda sock: None)
     clock = {"t": 1000.0}
     monkeypatch.setattr(mailmod.imaplib, "IMAP4", Conn)
     monkeypatch.setattr(mailmod.time, "monotonic", lambda: clock["t"])
     client = ProtonMailClient(
-        account=AccountConfig(username="me@proton.me"),
+        account=AccountConfig(
+            username="me@proton.me", bridge_cert_sha256=hashlib.sha256(b"cert").hexdigest()
+        ),
         mail=MailConfig(permission=Permission.readonly, scope=ScopeConfig(sources=[SRC])),
         password_provider=lambda: "pw",
     )
@@ -925,9 +935,9 @@ def test_cert_pin_accepts_match_rejects_mismatch():
         client._verify_pinned_cert(_TLSConn(der + b"tampered"))
 
 
-def test_cert_pin_is_noop_when_unset():
-    # No fingerprint configured -> never inspects the socket (current behaviour preserved).
-    _pinned_client(None)._verify_pinned_cert(object())
+def test_cert_check_fails_when_no_pin_is_set():
+    with pytest.raises(MailError, match="--show-cert"):
+        _pinned_client(None)._verify_pinned_cert(_TLSConn(b"any certificate"))
 
 
 # -- semantic peek: thread line-hash fold (drop repeats, keep modified quotes) ---------
@@ -1367,3 +1377,13 @@ def test_reading_never_marks_mail_as_read():
     assert bodies
     assert all("BODY.PEEK[" in item or "RFC822.SIZE" in item for item in bodies)
     assert not any("BODY[" in item for item in bodies)
+
+
+def test_delete_is_refused_even_if_the_tool_were_offered_by_mistake():
+    """The server hides the tool; this is the second check behind it."""
+
+    fake = _FakeIMAP({SRC: [{"uid": "1", "raw": _msg("<m1@x>"), "flags": set()}], "Trash": []})
+    client = _client(fake, sources=[SRC], allow_delete=False)
+    with pytest.raises(mailmod.scope_mod.ScopeError, match="not enabled"):
+        client.delete_message(_mid(client, SRC, "1"))
+    assert len(fake._mb[SRC]) == 1 and fake._mb["Trash"] == []

@@ -117,6 +117,18 @@ def test_check_reports_a_missing_drafts_or_trash_folder(tmp_path, bridge, capsys
     assert code == 1 and f"[FAIL] {box}" in out
 
 
+def test_check_only_confirms_that_a_move_to_folder_exists(tmp_path, bridge, capsys):
+    bridge[USER] = PASSWORD
+    path = workspace(tmp_path)
+    text = path.read_text("utf-8")
+    for folder, code in ((next(b for b in BOXES if b.startswith("Labels/")), 0),
+                         ("Folders/Nowhere", 1)):
+        path.write_text(text.replace("mail:\n", f'mail:\n  move_to: ["{folder}"]\n', 1), "utf-8")
+        result, out = check(path, capsys)
+        assert result == code
+        assert ("never read" in out) == (code == 0) and ("[FAIL] move_to" in out) == (code == 1)
+
+
 def test_check_reports_bridge_not_running(tmp_path, bridge, capsys):
     bridge[USER] = PASSWORD
     Bridge.port = 9
@@ -135,14 +147,15 @@ def test_check_never_sends_the_password_to_an_unpinned_remote_bridge(tmp_path, b
     bridge[USER] = PASSWORD
     file = workspace(tmp_path, pin=None, account="  imap_host: 192.168.1.20\n")
     code, out = check(file, capsys)
-    assert code == 1 and "another computer" in out
+    assert code == 1 and "compare the two" in out
     assert "login" not in Bridge.log
 
 
-def test_check_warns_about_an_unpinned_certificate_and_prints_the_line(tmp_path, bridge, capsys):
+def test_check_fails_an_unpinned_certificate_and_prints_the_line(tmp_path, bridge, capsys):
     bridge[USER] = PASSWORD
     code, out = check(workspace(tmp_path, pin=None), capsys)
-    assert code == 0 and "[warn]" in out and f'bridge_cert_sha256: "{PIN}"' in out
+    assert code == 1 and "[FAIL] Certificate" in out and f'bridge_cert_sha256: "{PIN}"' in out
+    assert "login" not in Bridge.log and "compare the two" not in out
 
 
 def test_check_reports_a_missing_and_a_wrong_password(tmp_path, bridge, capsys):

@@ -27,9 +27,9 @@ import threading
 import time
 import unicodedata
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.errors import HeaderParseError
 from email.header import decode_header
 from email.message import EmailMessage, Message
@@ -41,15 +41,14 @@ from email.utils import (
     parseaddr,
     parsedate_to_datetime,
 )
-from pathlib import Path
 
 from bs4 import BeautifulSoup
 from markdownify import MarkdownConverter
 
-from . import saving
+from . import local_files, saving
 from . import scope as scope_mod
 from .compose import as_html
-from .config import AccountConfig, MailConfig, ScopeConfig, unpinned_remote_error
+from .config import AccountConfig, MailConfig, ScopeConfig, unpinned_error
 from .visible import remove_hidden, strip_invisible
 
 # Headers we ask the server for; enough to enforce scope and to build threads/replies.
@@ -70,6 +69,9 @@ _HEADER_FIELDS = [
 
 _UID_RE = re.compile(rb"UID (\d+)")
 _FLAGS_RE = re.compile(rb"FLAGS \(([^)]*)\)")
+_RECEIVED_RE = re.compile(
+    rb'INTERNALDATE " ?(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d\d):(\d\d):(\d\d) ([+-]\d{4})"'
+)
 
 #: Safety ceiling on messages scanned per source mailbox. Source folders are user-curated
 #: (deny-by-default), so this is generous; it only bounds work if scope targets a huge box.
@@ -80,6 +82,11 @@ _MAX_SCAN_PER_SOURCE = 5000
 #: This keeps the many _select()/_connect() calls in a single operation from each paying a
 #: round-trip, while still recovering a connection that died during an idle gap.
 _CONN_PROBE_IDLE_SECONDS = 30.0
+
+
+#: The most emails one call may change, and the most it may put where they can't be read again.
+MAX_CHANGES = 25
+MAX_FILED = 10
 
 
 class MailError(Exception):
@@ -104,6 +111,7 @@ class MessageHeader:
     delivery: list[str] = field(default_factory=list)
     is_starred: bool = False
     is_unread: bool = False
+    received: datetime | None = None  # when the server says it arrived; the sender has no say
 
     @property
     def scope_addresses(self) -> list[str]:
@@ -397,8 +405,8 @@ class ProtonMailClient:
     #: single shared connection if the MCP host dispatches tool calls concurrently.
     _SYNCHRONIZED = (
         "list_folders", "digest", "get_thread", "get_message", "search_mail",
-        "draft_reply", "save_draft", "update_draft", "set_seen", "set_star",
-        "move_message", "apply_label", "remove_label", "delete_message",
+        "draft_reply", "draft_forward", "save_draft", "update_draft", "set_seen",
+        "set_star", "move_message", "apply_label", "remove_label", "delete_message",
         "prepare_draft_send", "discard_draft",
     )
 
@@ -427,6 +435,9 @@ class ProtonMailClient:
         # Draft id -> (In-Reply-To, References chain). Bridge drops these when it saves a
         # draft, so they are kept here (in memory only) for prepare_draft_send to restore.
         self._reply_headers: dict[str, tuple[str, list[str]]] = {}
+        # For the audit log: the Message-IDs behind ids given to the model. In memory only.
+        self._known_message_ids: dict[tuple[str, str], str] = {}
+        self._thread_members: dict[str, list[str]] = {}
         # Drafts replaced in the last couple of minutes (see _trash_returned_drafts).
         self._replaced: list[_ReplacedDraft] = []
         # One reentrant lock guards the shared IMAP connection; reentrant so a synchronized
@@ -455,6 +466,20 @@ class ProtonMailClient:
                 "pass in this session. Obtain ids from those tools rather than constructing "
                 "or reusing them."
             )
+
+    def message_ids(self, token: str) -> list[str]:
+        """The Message-IDs behind an id we issued, as far as they have been read. For the audit
+        log only: a sender chooses these, so they must not reach the model."""
+
+        if token not in self._issued_ids:
+            return []
+        if token in self._thread_roots:
+            return self._thread_members.get(token, [])
+        try:
+            known = self._known_message_ids.get(self._ids.decode(token))
+        except MailError:  # a folder name, returned when Bridge gave no id for a draft
+            return []
+        return [known] if known else []
 
     def _thread_token(self, root: str) -> str:
         """The opaque id for a thread: stable within a session, meaningless outside it."""
@@ -506,7 +531,7 @@ class ProtonMailClient:
                 self._last_active = time.monotonic()
                 return self._conn
         account = self._account
-        if problem := unpinned_remote_error(account.imap_host, account.bridge_cert_sha256):
+        if problem := unpinned_error(account.bridge_cert_sha256):
             raise MailError(problem)
         password = self._password_provider()
         if not password:
@@ -530,14 +555,14 @@ class ProtonMailClient:
         """Pin Proton Bridge's TLS certificate (TOFU).
 
         imaplib's STARTTLS accepts Bridge's self-signed cert without verification, so a local
-        process could MITM the loopback. When ``account.bridge_cert_sha256`` is configured we
-        compare the presented cert's SHA-256 to it and fail closed on mismatch. No-op when
-        unset, which ``_connect`` allows only for a Bridge on this computer. Capture the fingerprint with ``protonbound --show-cert``.
+        process could MITM the loopback. We compare the presented cert's SHA-256 to
+        ``account.bridge_cert_sha256`` and fail closed if it differs or is unset. Capture the
+        fingerprint with ``protonbound --show-cert``.
         """
 
         expected = self._account.bridge_cert_sha256
-        if not expected:
-            return
+        if problem := unpinned_error(expected):
+            raise MailError(problem)
         der = conn.sock.getpeercert(binary_form=True)
         if not der:
             raise MailError("Proton Bridge presented no TLS certificate to pin against")
@@ -581,6 +606,8 @@ class ProtonMailClient:
             self._reset()
 
     def _select(self, mailbox: str, readonly: bool = True) -> imaplib.IMAP4:
+        if mailbox in self._mail.move_to:
+            raise scope_mod.ScopeError(f"{mailbox!r} only takes mail in and is never opened")
         conn = self._connect()
         typ, _ = conn.select(_quote_mailbox(mailbox), readonly=readonly)
         if typ != "OK":
@@ -613,11 +640,15 @@ class ProtonMailClient:
             return []
         conn = self._select(mailbox, readonly=True)
         fields = " ".join(_HEADER_FIELDS)
-        item = f"(FLAGS BODY.PEEK[HEADER.FIELDS ({fields})])"
+        item = f"(FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS ({fields})])"
         typ, data = conn.uid("FETCH", ",".join(uids), item)
         if typ != "OK":
             raise MailError(f"FETCH failed in {mailbox!r}")
-        return _parse_fetch(mailbox, data)
+        headers = _parse_fetch(mailbox, data)
+        self._known_message_ids.update(
+            {(h.mailbox, h.uid): h.message_id for h in headers if h.message_id}
+        )
+        return headers
 
     def _all_uids(self, mailbox: str) -> list[str]:
         """Every UID in a mailbox, ascending (lowest/oldest-delivered UID first)."""
@@ -682,6 +713,8 @@ class ProtonMailClient:
         that single mailbox is scanned (the caller is responsible for checking it is in scope
         first); scope is still re-applied per message, so this can only narrow the result."""
 
+        # Asked of the server too, or the scan limit could stop short of the period wanted.
+        criteria = [*_date_criteria(self._scope), *(criteria or [])]
         results: list[MessageHeader] = []
         folders = self.list_folders()
         if source is not None:
@@ -694,7 +727,8 @@ class ProtonMailClient:
             )
             for header in self._fetch_headers(mailbox, uids):
                 if scope_mod.message_in_scope(
-                    header.mailbox, header.scope_addresses, header.is_starred, self._scope
+                    header.mailbox, header.scope_addresses, header.is_starred, self._scope,
+                    header.received,
                 ):
                     results.append(header)
         return results
@@ -837,6 +871,7 @@ class ProtonMailClient:
             messages.append(rendered)
         messages.reverse()
         self._issue(*(m["id"] for m in messages))  # message ids now usable by by-id tools
+        self._thread_members[thread_id] = [m.message_id for m in msgs if m.message_id]
         thread = {
             "thread_id": thread_id,
             "subject": fence_field(msgs[-1].subject),
@@ -1045,6 +1080,62 @@ class ProtonMailClient:
                 "revealing you were BCC'd. Widen recipients deliberately if intended."
                 if forced_sender_only
                 else None
+            ),
+        }
+
+    def draft_forward(self, message_id: str) -> dict:
+        """Save a copy of one message to Drafts as a forward, addressed to nobody.
+
+        The caller chooses only which message. We copy its text, so a model cannot misquote it,
+        and take no note or recipient, so a hijacked one has nothing to add to it.
+        """
+
+        self._require_issued(message_id)
+        mailbox, uid = self._ids.decode(message_id)
+        scope_mod.assert_source_in_scope(mailbox, self._scope)
+        returned = self._trash_returned_drafts()
+        source = self._require_header(mailbox, uid)
+        original = self._fetch_message(mailbox, uid)
+        if original is None:
+            raise MailError("Nothing was saved: the original message could not be read")
+        text, hidden = _extract_visible(original)
+
+        subject = " ".join(source.subject.split())
+        msg = EmailMessage()
+        msg["From"] = self._reply_from(source)
+        msg["Subject"] = (
+            subject if subject.lower().startswith(("fwd:", "fw:")) else f"Fwd: {subject}".strip()
+        )
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid()
+        # Never the delivery headers: they can show who was sent a blind copy.
+        details = {
+            "From": source.from_addr, "Date": _clean_date(source.date), "Subject": subject,
+            "To": ", ".join(source.to), "Cc": ", ".join(source.cc),
+        }
+        lines = [f"{name}: {' '.join(value.split())}" for name, value in details.items() if value]
+        heading = "---------- Forwarded message ----------"
+        self._write_body(msg, "\n".join([heading, *lines, "", text]))
+        attached = self._attach(
+            msg,
+            (self._attachment_file(part, n) for n, part in enumerate(
+                [*_attachments(original), *_unnamed_invitation(original)])),
+        )
+
+        location = self._append_draft(msg)
+        self._issue(location)
+        return {
+            "drafted": True,
+            "draft_id": location,
+            "from": msg["From"],
+            "subject": fence_field(msg["Subject"]),
+            "attachments": attached,
+            **_hidden_note(hidden),
+            **returned,
+            "note": (
+                "The recipient is blank for the user to fill in. The text and attachments were "
+                "copied, but not the layout or pictures within the text; to keep those, the "
+                "user can forward the original in Proton Mail."
             ),
         }
 
@@ -1334,46 +1425,138 @@ class ProtonMailClient:
         self._reply_headers.pop(draft_id, None)
         self._delete_uid(drafts, uid)
 
-    def set_seen(self, message_id: str, seen: bool) -> dict:
+    def mark_messages(self, message_ids: Sequence[str], seen: bool) -> dict:
+        return self._change_each(message_ids, lambda i: self.set_seen(i, seen) and i)
+
+    def star_messages(self, message_ids: Sequence[str], starred: bool) -> dict:
+        # Where only starred mail is in scope, removing a star can't be undone from here.
+        limit = 1 if self._scope.require_starred and not starred else MAX_CHANGES
+        return self._change_each(message_ids, lambda i: self.set_star(i, starred) and i, limit)
+
+    def move_messages(self, message_ids: Sequence[str], destination: str) -> dict:
+        scope_mod.assert_destination_allowed(destination, self._mail)
+        filing = destination in self._mail.move_to
+
+        def move(message_id: str) -> dict:
+            moved = self.move_message(message_id, destination)
+            return {name: moved[name] for name in ("subject", "sender", "date")}
+
+        result = self._change_each(message_ids, move, MAX_FILED if filing else MAX_CHANGES)
+        note = (
+            f"{destination!r} can't be opened from here, so you can't read these again or move "
+            "them back. Tell the user which emails were moved and where."
+            if filing
+            else "Moved emails have new ids. Search again before using them."
+        )
+        return {"to": destination, **result, "note": note}
+
+    def label_messages(
+        self, message_ids: Sequence[str], label: str, applied: bool = True
+    ) -> dict:
+        change = self.apply_label if applied else self.remove_label
+        limit = MAX_FILED if label in self._mail.move_to else MAX_CHANGES
+        return self._change_each(message_ids, lambda i: change(i, label) and i, limit)
+
+    def _change_each(
+        self, message_ids: Sequence[str], change: Callable, limit: int = MAX_CHANGES
+    ) -> dict:
+        """Change each message in turn, each with its own checks. Fails only if none changed."""
+
+        ids = list(dict.fromkeys(message_ids))
+        if not ids:
+            raise MailError("Give the id of at least one message")
+        if len(ids) > limit:
+            raise MailError(
+                f"Nothing was changed: {len(ids)} messages were given, and this takes at most "
+                f"{limit} at a time"
+            )
+        changed: list = []
+        failed: list[dict] = []
+        unconfirmed: list[dict] = []
+        errors: list[Exception] = []
+        for position, message_id in enumerate(ids):
+            try:
+                changed.append(change(message_id))
+            except (scope_mod.ScopeError, MailError) as exc:
+                failed.append({"message_id": message_id, "reason": str(exc)})
+                errors.append(exc)
+            except (imaplib.IMAP4.error, OSError):
+                if not changed:
+                    raise
+                unconfirmed.append({
+                    "message_id": message_id,
+                    "reason": "Bridge did not confirm this change; check before trying again",
+                })
+                failed += [{"message_id": i, "reason": "Not attempted"} for i in ids[position + 1:]]
+                break
+        if not changed:
+            refused = all(isinstance(exc, scope_mod.ScopeError) for exc in errors)
+            reasons = "; ".join(dict.fromkeys(str(exc) for exc in errors))
+            raise (scope_mod.ScopeError if refused else MailError)(reasons)
+        return {
+            "changed": changed,
+            **({"unconfirmed": unconfirmed} if unconfirmed else {}),
+            **({"not_changed": failed} if failed else {}),
+        }
+
+    def _require_changeable(self, message_id: str) -> MessageHeader:
+        """The message behind an id, if it is in scope *now*: the user may have moved it or
+        removed its star since the id was given out."""
+
         self._require_issued(message_id)
         mailbox, uid = self._ids.decode(message_id)
         scope_mod.assert_source_in_scope(mailbox, self._scope)
+        return self._require_header(mailbox, uid)
+
+    def set_seen(self, message_id: str, seen: bool) -> dict:
+        source = self._require_changeable(message_id)
+        mailbox, uid = source.mailbox, source.uid
         self._store_flag(mailbox, uid, "\\Seen", add=seen)
         return {"message_id": message_id, "seen": seen}
 
     def set_star(self, message_id: str, starred: bool) -> dict:
-        self._require_issued(message_id)
-        mailbox, uid = self._ids.decode(message_id)
-        scope_mod.assert_source_in_scope(mailbox, self._scope)
+        source = self._require_changeable(message_id)
+        mailbox, uid = source.mailbox, source.uid
         self._store_flag(mailbox, uid, "\\Flagged", add=starred)
         return {"message_id": message_id, "starred": starred}
 
     def move_message(self, message_id: str, destination: str) -> dict:
-        self._require_issued(message_id)
-        mailbox, uid = self._ids.decode(message_id)
-        scope_mod.assert_source_in_scope(mailbox, self._scope)
-        scope_mod.assert_source_in_scope(destination, self._scope)
-        self._move_uid(mailbox, uid, destination)
-        return {"moved": True, "from": mailbox, "to": destination}
+        scope_mod.assert_destination_allowed(destination, self._mail)
+        source = self._require_changeable(message_id)
+        self._move_uid(source.mailbox, source.uid, destination)
+        return {
+            "moved": True,
+            "from": source.mailbox,
+            "to": destination,
+            "subject": fence_field(source.subject),
+            "sender": fence_odd_address(source.from_addr),
+            "date": _clean_date(source.date),
+        }
 
     def apply_label(self, message_id: str, label: str) -> dict:
-        self._require_issued(message_id)
-        mailbox, uid = self._ids.decode(message_id)
-        scope_mod.assert_source_in_scope(mailbox, self._scope)
-        scope_mod.assert_source_in_scope(label, self._scope)
-        conn = self._select(mailbox, readonly=False)
-        typ, _ = conn.uid("COPY", uid, _quote_mailbox(label))
+        scope_mod.assert_destination_allowed(label, self._mail)
+        if not label.startswith("Labels/"):
+            # Mail is in one folder at a time, so this would move it without saying so.
+            raise scope_mod.ScopeError(f"{label!r} is a folder, not a label. Use move_message")
+        source = self._require_changeable(message_id)
+        conn = self._select(source.mailbox, readonly=False)
+        typ, _ = conn.uid("COPY", source.uid, _quote_mailbox(label))
         if typ != "OK":
             raise MailError(f"Could not apply label {label!r}")
         return {"labeled": True, "label": label}
 
     def remove_label(self, message_id: str, label: str) -> dict:
-        self._require_issued(message_id)
-        mailbox, uid = self._ids.decode(message_id)
-        scope_mod.assert_source_in_scope(mailbox, self._scope)
+        if label in self._mail.move_to:
+            raise scope_mod.ScopeError(
+                f"{label!r} can be added to mail but not removed, which would mean opening it"
+            )
         scope_mod.assert_source_in_scope(label, self._scope)
+        if not label.startswith("Labels/"):
+            # The copy deleted below would be the email itself.
+            raise scope_mod.ScopeError(f"{label!r} is a folder, not a label, so can't be removed")
+        source = self._require_changeable(message_id)
         # Removing a label == deleting the message's copy that lives in the label mailbox.
-        header = self._find_in_mailbox(label, mailbox, uid)
+        header = self._find_in_mailbox(label, source.mailbox, source.uid)
         if header is None:
             raise MailError(f"Message is not labeled {label!r}")
         self._delete_uid(label, header.uid)
@@ -1382,11 +1565,9 @@ class ProtonMailClient:
     def delete_message(self, message_id: str) -> dict:
         if not self._mail.allow_delete:
             raise scope_mod.ScopeError("delete is not enabled for this workspace")
-        self._require_issued(message_id)
-        mailbox, uid = self._ids.decode(message_id)
-        scope_mod.assert_source_in_scope(mailbox, self._scope)
+        source = self._require_changeable(message_id)
         trash = scope_mod.resolve_write_target("trash", self._mail)
-        self._move_uid(mailbox, uid, trash)
+        self._move_uid(source.mailbox, source.uid, trash)
         return {"deleted": True, "to": trash}
 
     # -- helpers ----------------------------------------------------------------------
@@ -1397,7 +1578,8 @@ class ProtonMailClient:
             raise MailError(f"Message {uid} not found in {mailbox!r}")
         header = headers[0]
         if not scope_mod.message_in_scope(
-            header.mailbox, header.scope_addresses, header.is_starred, self._scope
+            header.mailbox, header.scope_addresses, header.is_starred, self._scope,
+            header.received,
         ):
             raise scope_mod.ScopeError("Message is outside this workspace's scope")
         return header
@@ -1444,7 +1626,10 @@ class ProtonMailClient:
         typ, data = conn.uid("FETCH", uid, "(BODY.PEEK[])")
         if typ != "OK" or not data or not isinstance(data[0], tuple):
             return None
-        return email.message_from_bytes(data[0][1])
+        msg = email.message_from_bytes(data[0][1])
+        if message_id := _raw_header(msg, "Message-ID").strip():
+            self._known_message_ids[(mailbox, uid)] = message_id
+        return msg
 
     def _fetch_body(self, mailbox: str, uid: str) -> str:
         msg = self._fetch_message(mailbox, uid)
@@ -1473,13 +1658,7 @@ class ProtonMailClient:
                 raise MailError(
                     f"No attachment #{index} on message {spec['from_message']!r}"
                 )
-            part = parts[index]
-            if part.is_multipart() and part.get_content_type() not in _ATTACHED_EMAIL_TYPES:
-                raise MailError(f"Attachment #{index} is not a single file and can't be attached")
-            payload = _attachment_bytes(part)
-            self._check_attachment_size(payload)
-            name = _filename(part) or f"attachment-{index}"
-            return name, part.get_content_type(), payload
+            return self._attachment_file(parts[index], index)
         if "path" in spec:
             if not self._mail.allow_local_attachments:
                 raise scope_mod.ScopeError(
@@ -1489,10 +1668,20 @@ class ProtonMailClient:
             return self._read_local_attachment(spec["path"])
         raise MailError("attachment spec must have 'from_message' or 'path'")
 
+    def _attachment_file(self, part, index: int) -> tuple[str, str, bytes]:
+        if part.is_multipart() and part.get_content_type() not in _ATTACHED_EMAIL_TYPES:
+            raise MailError(f"Attachment #{index} is not a single file and can't be attached")
+        payload = _attachment_bytes(part)
+        self._check_attachment_size(payload)
+        ctype = part.get_content_type()
+        name = "invite.ics" if ctype == "text/calendar" else f"attachment-{index}"
+        return _filename(part) or name, ctype, payload
+
     def _read_local_attachment(self, path: str) -> tuple[str, str, bytes]:
-        file = Path(path).expanduser()
-        if not file.is_file():
-            raise MailError(f"Attachment file not found: {path}")
+        try:
+            file = local_files.find(path, self._mail.local_attachment_folders)
+        except FileNotFoundError:
+            raise MailError(f"Attachment file not found: {path}") from None
         payload = file.read_bytes()
         self._check_attachment_size(payload)
         ctype, _ = mimetypes.guess_type(file.name)
@@ -1524,12 +1713,14 @@ class ProtonMailClient:
             msg.set_content(text)
 
     def _add_attachments(self, msg: EmailMessage, specs: list[dict] | None) -> list[dict]:
-        """Attach each spec to `msg`; return a name/size listing for the draft summary so a
+        return self._attach(msg, (self._resolve_attachment(spec) for spec in specs or []))
+
+    def _attach(self, msg: EmailMessage, files: Iterable[tuple[str, str, bytes]]) -> list[dict]:
+        """Attach each file to `msg`; return a name/size listing for the draft summary so a
         human reviewing the draft can see exactly what was attached."""
 
         attached: list[dict] = []
-        for spec in specs or []:
-            name, ctype, payload = self._resolve_attachment(spec)
+        for name, ctype, payload in files:
             maintype, _, subtype = ctype.partition("/")
             if ctype in _ATTACHED_EMAIL_TYPES:
                 # Must go in as a message, kept as it is: these types may not be base64.
@@ -1666,10 +1857,39 @@ _IMAP_MONTHS = (
 )
 
 
-def _imap_date(dt: datetime) -> str:
-    """Format a datetime as an IMAP date (``dd-Mon-yyyy``), locale-independently."""
+def _imap_date(dt: date) -> str:
+    """Format a date as an IMAP date (``dd-Mon-yyyy``), locale-independently."""
 
     return f"{dt.day:02d}-{_IMAP_MONTHS[dt.month - 1]}-{dt.year}"
+
+
+def _date_criteria(scope: ScopeConfig) -> list[str]:
+    """Narrows a search to the scope's dates. A day too wide at each end, since the server's days
+    may start at another hour; the exact limits are applied to what it returns."""
+
+    since, before = scope.since, scope.before
+    if scope.max_age_days:
+        since = (datetime.now(UTC) - timedelta(days=scope.max_age_days)).date()
+    criteria = []
+    if since:
+        criteria += ["SINCE", _imap_date(since - timedelta(days=1))]
+    if before:
+        criteria += ["BEFORE", _imap_date(before + timedelta(days=1))]
+    return criteria
+
+
+def _received(meta: bytes) -> datetime | None:
+    found = _RECEIVED_RE.search(meta)
+    if not found:
+        return None
+    day, month, year, *clock, zone = (part.decode() for part in found.groups())
+    try:
+        number = [m.lower() for m in _IMAP_MONTHS].index(month.lower()) + 1
+        return datetime.strptime(
+            f"{year}-{number}-{day} {':'.join(clock)} {zone}", "%Y-%m-%d %H:%M:%S %z"
+        )
+    except ValueError:
+        return None
 
 
 def _search_criteria(
@@ -1726,6 +1946,7 @@ def _parse_fetch(mailbox: str, data: list) -> list[MessageHeader]:
             delivery=_delivery_addresses(parsed),
             is_starred="\\Flagged" in flags,
             is_unread="\\Seen" not in flags,
+            received=_received(meta),
         )
         headers.append(header)
     return headers
@@ -2085,6 +2306,26 @@ def _attachments(msg) -> list:
     if msg.get_content_disposition() == "attachment" or (_filename(msg) and not is_text):
         return [msg]
     return []
+
+
+def _unnamed_invitation(msg) -> list:
+    """A calendar invitation sent as neither text nor file, unless it is attached as well."""
+
+    if any(
+        part.get_content_type() in ("text/calendar", "application/ics")
+        or _filename(part).lower().endswith(".ics")
+        for part in _attachments(msg)
+    ):
+        return []
+
+    def find(part) -> list:
+        if _is_attachment(part):
+            return []
+        if part.get_content_maintype() == "multipart":
+            return [found for sub in _subparts(part) for found in find(sub)]
+        return [part] if part.get_content_type() == "text/calendar" else []
+
+    return find(msg)[:1]
 
 
 def _attachment_bytes(part) -> bytes:

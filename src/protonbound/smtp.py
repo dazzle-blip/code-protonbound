@@ -13,7 +13,7 @@ import hashlib
 import re
 import smtplib
 
-from .config import unpinned_remote_error
+from .config import unpinned_error
 
 
 class SmtpError(Exception):
@@ -31,14 +31,14 @@ def _verify_pinned_cert(conn: smtplib.SMTP, expected: str | None) -> None:
 
     smtplib's STARTTLS, like imaplib's, accepts Bridge's self-signed cert without
     verification, so a local process could MITM the loopback — and here that loopback
-    carries the Bridge *password*. When ``account.bridge_cert_sha256`` is configured we
-    compare the presented cert's SHA-256 to it and fail closed BEFORE login. No-op when
-    unset, which ``_deliver`` allows only for a Bridge on this computer. Capture the value with
-    ``protonbound --show-cert``; the same fingerprint pins both IMAP and SMTP.
+    carries the Bridge *password*. We compare the presented cert's SHA-256 to
+    ``account.bridge_cert_sha256`` and fail closed BEFORE login if it differs or is unset.
+    Capture the value with ``protonbound --show-cert``; the same fingerprint pins both IMAP
+    and SMTP.
     """
 
-    if not expected:
-        return
+    if problem := unpinned_error(expected):
+        raise SmtpError(problem)
     der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
     if not der:
         raise SmtpError("Proton Bridge presented no TLS certificate to pin against")
@@ -62,14 +62,14 @@ def _deliver(
     payload: bytes,
     bridge_cert_sha256: str | None,
 ) -> None:
-    """Run one Bridge SMTP transaction: STARTTLS, optional cert-pin, login, send.
+    """Run one Bridge SMTP transaction: STARTTLS, cert-pin, login, send.
 
-    The single place ``smtplib`` actually transmits. When ``bridge_cert_sha256`` is set,
-    Bridge's TLS cert is pinned after STARTTLS and the send fails closed — before credentials
-    are transmitted — if it does not match.
+    The single place ``smtplib`` actually transmits. Without a ``bridge_cert_sha256``
+    nothing is contacted. Bridge's TLS cert is checked after STARTTLS and the send fails
+    closed — before credentials are transmitted — if it does not match.
     """
 
-    if problem := unpinned_remote_error(smtp_host, bridge_cert_sha256):
+    if problem := unpinned_error(bridge_cert_sha256):
         raise SmtpError(problem)
     with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as conn:
         conn.ehlo()

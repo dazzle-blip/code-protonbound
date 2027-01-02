@@ -11,8 +11,8 @@ that file allows it.** The agent cannot read or change the file through ProtonBo
 **On this page:** [Scope](#scope) · [Tools](#tools) ·
 [Drafts](#drafts) · [Signature and style](#signature-and-writing-style) ·
 [Bridge's certificate](#pin-bridges-certificate) · [Sending](#sending) ·
-[Attachments](#attachments) · [Limits](#limit-how-much-the-ai-sees-at-once) ·
-[All settings](#all-settings)
+[Attachments](#attachments) · [Audit log](#audit-log) · [Limits](#limit-how-much-the-ai-sees-at-once) ·
+[Move-only folders](#folders-the-ai-can-file-into-but-not-read) · [All settings](#all-settings)
 
 ## Scope
 
@@ -30,8 +30,69 @@ An email is visible only if it passes **every** filter you set:
 2. If `require_starred` is `true`, it is starred.
 3. If `addresses` is not empty, one of those addresses sent or received it. This includes mail BCC'd
    to one of your aliases.
+4. If you set [dates](#dates), it arrived within them.
 
-`All Mail` is a valid source, but it gives the AI everything.
+| Limit by | How |
+|---|---|
+| Folder | List it in `sources` |
+| Label | List it in `sources`, as `Labels/Name` |
+| Whole mailbox | `sources: [All Mail]`. Read [the warnings](../GETTING_STARTED.md#your-whole-mailbox) first |
+| Star | `require_starred: true` |
+| Address | `addresses` |
+| Read or unread | Not possible. The AI can ask for unread mail only, but that is its choice, not a limit |
+| Date | [`since`, `before` or `max_age_days`](#dates) |
+| A folder **and** a label together | Not directly: two `sources` mean mail in either one. Instead, make a label just for the AI, such as `Labels/AI`, and list only that |
+
+These filters are checked again each time the AI reads or changes an email. If you move one out of these
+folders, or remove a star that `require_starred` needs, the AI can no longer reach it. It still has
+whatever it read earlier in the chat.
+
+### Dates
+
+```yaml
+mail:
+  scope:
+    sources: [Folders/Clients]
+    since: 2024-01-01
+    before: 2026-01-01
+```
+
+| To show the AI | Set |
+|---|---|
+| Only old mail | `before: 2026-01-01` |
+| One period, such as a tax year or a project | `since` and `before` |
+| Everything from a date onwards | `since: 2026-01-01` |
+| Only recent mail, moving forward each day | `max_age_days: 90`, on its own |
+
+- `since` includes that day. `before` does not. Both take dates from 1971 to 2999.
+- **With only old mail in view, a new malicious email cannot reach the AI.** One already in that period still
+  can.
+- **The date is when the email arrived, according to Bridge.** The date written in an email is ignored,
+  because the sender chooses it. Mail imported from another provider may carry a different date from the one
+  you expect, so check what the AI can see.
+- A conversation may appear without the emails outside the period, but a newer email can still quote them.
+
+### Folders the AI can file into but not read
+
+The AI can always move mail between its `sources`. To let it file mail somewhere it cannot read, list
+that folder or label under `move_to`:
+
+```yaml
+mail:
+  scope:
+    sources: [INBOX]
+  move_to: [Folders/Receipts, Labels/Filed]
+```
+
+- **ProtonBound never opens these folders**, so the AI cannot see what is in them, or take mail out.
+- **Only you can undo it.** If the AI files something wrongly, move it back in Proton Mail. ProtonBound
+  has the AI tell you what it moved, and the [audit log](#audit-log) records when and to which folder,
+  but a tricked AI might not tell you.
+- **Labels here can be added but not removed.** Adding one does not take the email out of reach.
+- **Mail stays readable through any other source it is in.** For example, if the email also has a label
+  listed under `sources`, the AI can still read it there. `All Mail` and `Starred` show every folder, so
+  they cannot be used with `move_to`.
+- Trash, Spam, Drafts and Sent cannot be listed.
 
 ## Tools
 
@@ -100,8 +161,8 @@ to write.
 ## Pin Bridge's certificate
 
 Bridge identifies itself with a certificate that it made itself, so ordinary checks cannot confirm it.
-You can record its fingerprint instead. ProtonBound then refuses to connect, **before sending your
-password**, if anything else answers.
+ProtonBound needs its fingerprint instead, and refuses to connect, **before sending your password**, if
+anything else answers. Without a recorded fingerprint it does not contact Bridge at all.
 
 `protonbound --setup` does this for you. To do it by hand:
 
@@ -119,13 +180,15 @@ password**, if anything else answers.
      bridge_cert_sha256: "ab:cd:ef:..."
    ```
 
+3. Restart your AI application.
+
+This trusts whatever is answering when you run it, so make sure that Bridge is running.
+
 If Bridge is later reinstalled, its certificate may change and ProtonBound will stop connecting. If
 you know why it changed, repeat these steps.
 
-**Bridge on another computer.** The fingerprint is then required, and ProtonBound will not start without
-it. That includes `host.docker.internal` and your computer's own network address. Run `--show-cert` on
-the computer running Bridge too and check that the two match, because one fetched over the network
-could come from an impostor.
+**Bridge on another computer.** Run `--show-cert` on the computer running Bridge too and check that the
+two match, because one fetched over the network could come from an impostor.
 
 ## Sending
 
@@ -154,7 +217,6 @@ the send tool.
   is not allowed, nothing is sent. Without it, the AI can send to anyone. Avoid shared domains such as
   `gmail.com`, which anyone can join. `send_to: []` blocks all sending.
 - **The sender is limited.** If `scope.addresses` is set, the AI can send only as one of those.
-- **[Record Bridge's certificate](#pin-bridges-certificate)** first.
 
 After sending, the draft is removed and Proton keeps the sent copy. Replies written since ProtonBound
 last started stay in their conversation.
@@ -211,9 +273,71 @@ Before you turn it on:
 
 `allow_local_attachments: true` lets the AI attach a file to a draft by its path.
 
-**This covers every file your account can open**, not one folder. A malicious email
-could try to get a private file attached. Leave it off unless you need it, and never combine it with
-sending.
+**On its own, this covers every file your account can open.** A malicious email could try to get a private
+file attached. Leave it off unless you need it, never combine it with sending, and list the folders you
+want to allow:
+
+```yaml
+mail:
+  allow_local_attachments: true
+  local_attachment_folders:
+    - C:/Users/you/Documents/ToAttach
+```
+
+| `allow_local_attachments` | `local_attachment_folders` | The AI can attach |
+|---|---|---|
+| `false` | ignored | No local files |
+| `true` | left out | Any file on this computer that you can open |
+| `true` | one or more full paths | Files in those folders and their subfolders |
+
+A shortcut or link that leads out of a listed folder is refused. On Windows, network paths such as
+`\\server\share` are always refused unless you list their folder.
+
+## Audit log
+
+ProtonBound records every tool the AI calls, including calls it refuses. These are the settings on Windows
+and most Linux computers if you leave them out:
+
+```yaml
+mail:
+  audit_log:
+    system: true                     # Windows Event Log or Linux journal
+    local: false                     # true, or a full path to a folder
+    read_only_if_log_fails: false
+```
+
+`audit_log: false` turns it all off.
+
+- **`system`** is harder for an AI to erase, because that needs administrator rights. The system decides
+  how long entries last, which may be only weeks. On Windows, other users of the computer can read them.
+- **`local`** keeps this workspace's own files for 90 days, in `.protonbound/logs/` in your home folder or
+  the folder you give. An AI that can run commands as you could change or delete them.
+- **Use both** for the best evidence. On macOS, only `local` is available, and it is on. It is also on by
+  default, in place of `system`, on Linux without the systemd journal, such as in a container.
+- **`read_only_if_log_fails`** decides what happens when an entry can't be written, for example because
+  the disk is full. With `false`, everything still works, with a warning. With `true`, the AI can only
+  read until logging works again: it cannot write, edit or send drafts, move, label, star, mark or delete
+  mail, or save attachments. On Linux this also needs `local`.
+
+An entry holds the time, workspace, tool, result, and the folder or label involved. Emails appear only as
+a code, up to 200 in one entry, and the rest are counted. It **never** holds their text, subjects, addresses or attachment names, or what was searched for.
+
+**To read it on Windows**, run this in PowerShell:
+
+```powershell
+Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='ProtonBound']]]" | ForEach-Object { $_.Properties[0].Value }
+```
+
+**On Linux**, run `journalctl -t protonbound`. The local files are plain text, one entry per line.
+
+**To find one email's entries**, copy the `Message-ID` from its headers in Proton Mail. This prints the
+code to search for:
+
+```bash
+protonbound --audit-id "<the-message-id>"
+```
+
+Codes need your computer's password store. Without one, entries leave them out.
 
 ## Limit how much the AI sees at once
 
@@ -242,8 +366,8 @@ stored as readable text.
 
 ## All settings
 
-Only `name`, `description`, `account.username`, `mail.permission` and `mail.scope.sources` are
-required, plus `write_targets.drafts` for `read-write`.
+Only `name`, `description`, `account.username`, `account.bridge_cert_sha256`, `mail.permission` and
+`mail.scope.sources` are required, plus `write_targets.drafts` for `read-write`.
 
 **Top level**
 
@@ -260,7 +384,7 @@ required, plus `write_targets.drafts` for `read-write`.
 | `from_address` | `username` | Who new drafts come from |
 | `imap_host`, `imap_port` | `127.0.0.1`, `1143` | Where Bridge listens for reading |
 | `smtp_host`, `smtp_port` | `127.0.0.1`, `1025` | Where Bridge listens for sending |
-| `bridge_cert_sha256` | | [Bridge's certificate fingerprint](#pin-bridges-certificate) |
+| `bridge_cert_sha256` | | [Bridge's certificate fingerprint](#pin-bridges-certificate). Nothing works without it |
 
 **`mail:`**
 
@@ -270,7 +394,10 @@ required, plus `write_targets.drafts` for `read-write`.
 | `tools` | none | The tools the AI gets |
 | `scope.sources` | | Folders and labels the AI can see |
 | `scope.require_starred` | `false` | Show only starred mail |
+| `scope.since`, `scope.before` | any | Show only mail that arrived [in this period](#dates) |
+| `scope.max_age_days` | any | Show only mail from the last so many days |
 | `scope.addresses` | any | Show only mail involving these addresses |
+| `move_to` | none | Folders and labels the AI can [file mail into but not read](#folders-the-ai-can-file-into-but-not-read) |
 | `write_targets.drafts` | | Where drafts go |
 | `write_targets.trash` | | Where replaced drafts and deleted mail go |
 | `allow_delete` | `false` | Allow `delete_message`, which moves mail to Trash |
@@ -280,7 +407,9 @@ required, plus `write_targets.drafts` for `read-write`.
 | `allow_smtp` | `false` | Allow `send_draft` |
 | `send_to` | anyone | Who the AI may send to |
 | `save_attachments` | off | Allow `save_attachment` |
-| `allow_local_attachments` | `false` | Let the AI attach any file from your computer |
+| `allow_local_attachments` | `false` | Let the AI attach files from your computer |
+| `local_attachment_folders` | anywhere | The only folders those files may come from |
+| `audit_log` | [on](#audit-log) | Where tool calls are recorded |
 | `max_attachment_mb` | `25` | Largest single attachment |
 | `max_total_attachment_mb` | `25` | Largest total for one draft |
 | `max_body_chars` | `20000` | Most text from one email |

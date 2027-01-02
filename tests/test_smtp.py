@@ -78,6 +78,7 @@ def _send_prepared(**overrides):
         from_addr="you@pm.me",
         recipients=["a@x.com", "b@x.com", "secret@x.com"],
         message_bytes=b"From: you@pm.me\r\nTo: a@x.com, b@x.com\r\n\r\nhi",
+        bridge_cert_sha256=_REAL_FP,
     )
     kwargs.update(overrides)
     return smtp.send_prepared_via_bridge(**kwargs)

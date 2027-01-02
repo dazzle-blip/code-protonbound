@@ -16,6 +16,9 @@ paths as shown, or double every backslash (`C:\\Users\\you`).
 **Never put your Bridge password in an app's settings.** ProtonBound reads it from your computer's
 password store.
 
+**Choose an app that cannot run commands or edit your files.** One that can, such as Claude Code, Cursor or
+VS Code in agent mode, could get round ProtonBound's limits. See [why](#other-tools-in-the-same-app).
+
 Use your personal settings rather than a project's, so that your mail is not available in every copy
 of a shared project.
 
@@ -58,7 +61,7 @@ claude mcp add --scope user --transport stdio my-mail -- /Users/you/.local/bin/p
 Check it with `claude mcp list`, or type `/mcp` inside Claude Code.
 [Claude Code's guide](https://code.claude.com/docs/en/mcp)
 
-Claude Code can also run commands and read files. Read
+**Claude Code can run commands and edit files, so ProtonBound's limits may not hold.** Read
 [the note on other tools](#other-tools-in-the-same-app) before you connect it.
 
 ## Cursor
@@ -104,6 +107,12 @@ from one and write in the other, so for full separation connect them to differen
 
 ## Other tools in the same app
 
-ProtonBound controls only its own tools. If the same assistant can also browse the web, run commands
-or send messages another way, a malicious email could try to use those instead. Where you can, use
-ProtonBound in an app or profile with few other tools, and keep your app's approval prompts on.
+ProtonBound controls only its own tools. If the same assistant can also browse the web or send messages
+another way, a malicious email could try to use those instead.
+
+**An assistant that can run commands or edit files as you can go round ProtonBound completely.** It could
+change ProtonBound's code or your workspace file, or read the Bridge password from your password store and
+connect to your mail directly. ProtonBound cannot prevent this.
+
+Use an app or profile with as few other tools as possible. If you do connect an assistant that can run
+commands, keep its approval prompts on and read each one. That lowers the risk but does not remove it.

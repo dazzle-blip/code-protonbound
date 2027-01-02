@@ -12,7 +12,7 @@ import getpass
 import os
 import sys
 
-from .config import is_this_computer, load_workspace, unpinned_remote_error
+from .config import is_this_computer, load_workspace, unpinned_error
 from .server import KEYRING_SERVICE, build_server
 
 
@@ -66,6 +66,20 @@ def _show_cert(workspace) -> int:
     return 0
 
 
+def _audit_id(message_id: str) -> int:
+    """Print an email's audit log name, so its entries can be searched for."""
+
+    from .audit import load_key, scramble
+
+    key = load_key()
+    if key is None:
+        print("protonbound: this computer's password store holds no audit key, so no emails "
+              "have been named in the audit log.", file=sys.stderr)
+        return 2
+    print(scramble(message_id, key))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="protonbound",
@@ -107,11 +121,19 @@ def main(argv: list[str] | None = None) -> int:
             "Example: --inspect search 'invoice'  or  --inspect threads --limit 5"
         ),
     )
+    parser.add_argument(
+        "--audit-id",
+        metavar="MESSAGE-ID",
+        help="Show how the audit log names the email with this Message-ID header, then exit.",
+    )
     args = parser.parse_args(argv)
 
     if args.setup:
         from .setup_wizard import run_setup
         return run_setup(args.workspace)
+
+    if args.audit_id:
+        return _audit_id(args.audit_id)
 
     args.workspace = args.workspace or os.environ.get("PROTONBOUND_WORKSPACE")
     if not args.workspace:
@@ -138,12 +160,10 @@ def main(argv: list[str] | None = None) -> int:
         from .inspector import run_inspect
         return run_inspect(workspace, list(args.inspect))
 
-    account = workspace.meta.account
-    hosts = [account.imap_host] + ([account.smtp_host] if workspace.mail.allow_smtp else [])
-    for host in hosts:
-        if problem := unpinned_remote_error(host, account.bridge_cert_sha256):
-            print(f"protonbound: {problem}", file=sys.stderr)
-            return 2
+    # Start anyway: every connection to Bridge is refused with this same message, which the user
+    # then sees in the AI application. Exiting would look there like an unexplained failure.
+    if problem := unpinned_error(workspace.meta.account.bridge_cert_sha256):
+        print(f"protonbound: {problem}", file=sys.stderr)
 
     server = build_server(workspace)
     server.run()  # stdio transport by default

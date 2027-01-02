@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.3.0 (January 2027)
+
+Adds an audit log, draft forwards, date limits and move-only folders, and requires Bridge's certificate to be
+pinned.
+
+### Action required when upgrading
+
+- Every workspace must have Bridge's certificate pinned in `bridge_cert_sha256`, including when Bridge is
+  on the same computer. Without it, every mail request is refused and the message says what to do.
+  Workspaces made with `--setup` already have it. For others, see
+  [Pin Bridge's certificate](docs/configuration.md#pin-bridges-certificate).
+- Tool calls are now recorded in an [audit log](docs/configuration.md#audit-log). To turn it off, set
+  `audit_log: false`.
+
+### Added
+
+- `audit_log`: records every tool call in the Windows Event Log or Linux journal, in files of the
+  workspace's own, or both. It never records what the mail says. `read_only_if_log_fails` allows only
+  reading while the log can't be written.
+- `draft_forward`: saves a copy of an email and its attachments to Drafts. The AI chooses only which email;
+  you add the recipient. Off until listed under `tools`.
+- `since`, `before` and `max_age_days` under `scope`: limit what the AI can see by when it arrived.
+- `move_to`: folders and labels the AI can file mail into but never read.
+- `set_read`, `set_star`, `move_message` and `set_label` take up to 25 emails at a time. Their
+  `message_id` input is now the list `message_ids`.
+- `--audit-id`: shows how the audit log names an email.
+- `local_attachment_folders`: limits which folders local files may be attached from.
+
+### Security
+
+- `set_label` no longer accepts a folder. Adding one could move the email without saying so.
+  Removing one took the email out of that folder even with deletion off, and could delete it permanently if
+  Trash or Drafts was among your `sources`.
+- Changing an email now checks it is still in scope, as reading already did. Before, in a workspace with
+  `require_starred`, the AI could change an email after you removed its star, and star it again to read it.
+- Bridge is never contacted unless its certificate is pinned, so another program on the same computer can
+  no longer pose as Bridge and collect its password.
+- On Windows, a file on a network path can't be attached unless its folder is listed. Opening one can
+  give the user's hashed Windows credentials to that server.
+
+### Changed
+
+- [How ProtonBound is tested](docs/testing.md) links each promise to its tests and says what is not tested.
+- The documentation now says plainly that ProtonBound's limits do not hold against an AI that can also run
+  commands or edit files as you, and advises against connecting it to one.
+- Getting started is shorter and covers giving the AI your whole mailbox. Writing the workspace file by hand
+  and installing with pip have moved to their own page.
+- A server without a pinned certificate now starts and explains the problem in the AI application. It
+  previously exited if Bridge was on another computer.
+- `--check` reports a missing pin as a failure.
+
 ## 0.2.0 (January 2027)
 
 Hardens drafts, sending and the handling of untrusted mail, and adds controls over how much the agent

@@ -46,5 +46,13 @@ jobs:
       - name: Run unit tests
         run: uv run pytest
 
+      # pymap is a mail server we didn't write. Required here, so a missing one can't pass as a skip.
+      - name: Test against a real mail server
+        env:
+          REQUIRE_MAIL_SERVER_TESTS: "1"
+        run: >-
+          uv run --with pymap==0.36.7 --with proxy-protocol==0.11.3 --with pysasl==1.2.0
+          pytest tests/test_mail_server.py
+
       - name: Lint & hygiene (pre-commit)
         run: uvx pre-commit run --all-files

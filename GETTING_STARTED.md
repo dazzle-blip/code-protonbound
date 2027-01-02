@@ -1,27 +1,21 @@
 # Getting started
 
-This guide sets up the recommended starting configuration: chosen folders, no sending, and Bridge's
-certificate pinned. Access is denied by default, so the agent gets only what you allow in step 3.
+Five steps. At the end, your AI can read the mail you choose, and cannot send anything.
 
-## 1. Requirements
+## 1. Before you start
 
-- **Proton Mail Bridge**, installed, signed in and running. It needs a paid Proton plan.
-  [Get Bridge](https://proton.me/mail/bridge).
-- **Git**.
-- **uv**, which also supplies Python if you do not have a suitable version.
-  [Get uv](https://docs.astral.sh/uv/getting-started/installation/), or
-  [use pip instead](#using-pip-instead-of-uv).
-
-In Bridge, open your account's mailbox details and note the **username** and **password** shown there.
-This is not your Proton password, which ProtonBound never needs.
+- **Proton Mail Bridge**, running and signed in. It needs a paid Proton plan.
+  [Get Bridge](https://proton.me/mail/bridge)
+- **Git** and **uv**. [Get uv](https://docs.astral.sh/uv/getting-started/installation/), or
+  [install with pip](docs/manual-setup.md#using-pip-instead-of-uv)
 
 ## 2. Install
+
+In a terminal:
 
 ```bash
 uv tool install git+https://github.com/dazzle-blip/code-protonbound
 ```
-
-If `protonbound` is not recognised afterwards, run `uv tool update-shell` and open a new terminal.
 
 ## 3. Run setup
 
@@ -29,153 +23,106 @@ If `protonbound` is not recognised afterwards, run `uv tool update-shell` and op
 protonbound --setup
 ```
 
-Setup asks for each of these in turn, and saves nothing until you confirm at the end:
+If that is not recognised, run `uv tool update-shell`, open a new terminal and try again.
 
-1. **Bridge's certificate.** ProtonBound records its fingerprint and refuses anything else that later
-   answers in Bridge's place.
-2. **The username and password from Bridge.** The password goes into your computer's own password store
-   (Windows Credential Manager, macOS Keychain or Linux Secret Service), not into a file.
-3. **The folders the agent may read**, chosen from a list. Start with one that holds nothing sensitive:
-   everything the agent reads is passed to your AI provider. Folders inside a chosen folder are not
-   included.
-4. **Read only, or read and save drafts.** Setup never enables sending, deleting or access to your files.
+| Setup asks | What to answer |
+|---|---|
+| Trust this certificate? | `y`, if Bridge is running. ProtonBound will then refuse anything posing as Bridge |
+| Bridge username and password | Copy both from your account's mailbox details in Bridge. This is **not** your Proton password |
+| Which folders and labels? | The numbers of the ones the AI may read. See [what to choose](#what-should-the-ai-see) |
+| Read only, or save drafts? | `1` to read only, or `2` to let it write drafts for you to send |
+| A name and description | Press Enter to accept the suggestions |
+| Save this? | `y`. Nothing is saved before this |
 
-It then checks the result and prints the entry your AI application needs. The settings are in
-`.protonbound/my-mail.yaml` in your home folder.
+Your password goes into your computer's password store, never into a file.
 
-## 4. Connect your AI application
+## 4. Connect your AI app
 
-Copy the entry that setup printed into your application's MCP settings, then restart the application.
-For Claude Desktop, those are under **Settings > Developer > Edit Config**. If the file already has an
-`mcpServers` section, add the entry inside it.
+Setup prints an entry for your app. In Claude Desktop, open **Settings > Developer > Edit Config**, add the
+entry, then quit Claude completely and open it again.
 
-[AI applications](docs/clients.md) covers Claude Desktop, Claude Code, Cursor and VS Code.
+Using something else, or not sure where it goes? See [AI apps](docs/clients.md).
 
-## 5. Verify the limits
+## 5. Try it
 
-1. Ask: **"Show the workspace info for my-mail."** Confirm that it lists only your folders and reports
-   that it cannot send.
-2. Ask: **"List recent conversations in my-mail, including read ones."** Confirm that all of them belong to
-   those folders.
-3. If you allowed drafts, ask: **"Save a test draft addressed to me."** Confirm that it appears in Drafts
-   and was not sent.
+Ask your AI:
 
-Review every draft before sending it. A malicious email can influence what the agent writes.
+1. **"Show the workspace info for my-mail."** It should list only the folders you chose, and say that it
+   cannot send.
+2. **"List recent conversations in my-mail, including read ones."** They should all come from those folders.
 
-## Checking a setup
-
-Run this whenever something does not work, and after every update:
+Something wrong? This tests each part and says how to fix it:
 
 ```bash
 protonbound --check --workspace ~/.protonbound/my-mail.yaml
 ```
 
-It tests the workspace file, Bridge, the certificate, the password and each folder, and says how to fix
-what fails. It also reports whether sending is disabled, enabled or deleted, and lists your folders as
-they must be written in the file.
+## What should the AI see?
+
+Everything the AI reads goes to its provider, so start small. You can change this later.
+
+| You want it to see | Choose in setup |
+|---|---|
+| One topic | That folder or label |
+| Only your inbox | `INBOX` |
+| **Your whole mailbox** | `All Mail`, the last one in the list |
+| Only mail you star | `All Mail`, then [add one line](#only-mail-you-star) |
+
+- **A folder does not include the folders inside it.** Choose each one you want.
+- **`INBOX` is only your inbox.** Mail you have archived, sent or filed in a folder is not in it.
+
+### Your whole mailbox
+
+`All Mail` covers every folder, including sent and archived mail. Proton leaves out Spam and Trash unless you
+change that in its settings. Before you choose it:
+
+- **Any email you have could reach your AI's provider**, including password resets and bank messages.
+- **Choose read only.** One malicious email could otherwise misuse your whole mailbox.
+- **Consider leaving out old mail.** Adding `max_age_days: 90` under `scope:` hides everything older than 90
+  days. See [Dates](docs/configuration.md#dates).
+- It looks at the 5,000 emails most recently added to each folder or label, so older mail may not be found.
+- If `All Mail` is missing from the list, turn on **Show All Mail** in Bridge's advanced settings.
+
+In the workspace file, it looks like this:
+
+```yaml
+mail:
+  permission: readonly
+  scope:
+    sources: [All Mail]
+```
+
+### Only mail you star
+
+Open `.protonbound/my-mail.yaml` in your home folder and add `require_starred`:
+
+```yaml
+  scope:
+    sources: [All Mail]
+    require_starred: true
+```
+
+Restart your AI app. Starring an email in Proton Mail now shows it to the AI, and removing the star hides it
+again.
+
+You can also limit it to certain addresses or dates. See [Scope](docs/configuration.md#scope).
 
 ## Next steps
 
-- **[Remove the sending code](docs/configuration.md#remove-sending-completely)** if this installation should
-  never send.
-- [Settings](docs/configuration.md): scope, attachments, signatures and limits
-- [Tools](docs/tools.md): what each tool does
-- [Security model](SECURITY_MODEL.md#what-it-does-not-protect-against): what ProtonBound cannot protect
-  you from
-
-For a second, separate set of folders, run `protonbound --setup` again and give it a different name. Each
-workspace runs on its own and cannot reach the other's mail.
+- **Keep work and personal mail apart:** run `protonbound --setup` again with a different name. Neither can
+  reach the other's mail.
+- **Never want it to send?** [Remove the sending code](docs/configuration.md#remove-sending-completely).
+- **Know the limits:** read [what ProtonBound cannot protect you
+  from](SECURITY_MODEL.md#what-it-does-not-protect-against).
+- **Change something:** see [Settings](docs/configuration.md) and [Tools](docs/tools.md), or
+  [write the file by hand](docs/manual-setup.md).
 
 ## Updating
 
-Read the [changelog](CHANGELOG.md), then run:
+Read the [changelog](CHANGELOG.md), then run this and restart your AI app:
 
 ```bash
 uv tool upgrade protonbound
 ```
 
-Restart your AI application afterwards. If you deleted the sending code, updating can restore it: run
-`--check` to see.
-
-## Writing the file yourself
-
-Setup is optional. In your home folder, create a folder called `.protonbound` and a file in it called
-`my-mail.yaml`. Paste this in, then change the two marked lines:
-
-```yaml
-name: my-mail
-description: Mail from my clients. Use it for questions about client work.
-
-account:
-  username: you@proton.me          # change this: the username from Bridge
-
-mail:
-  permission: read-write           # may save drafts, but not send
-  scope:
-    sources:
-      - Folders/Clients            # change this: the folder the AI can see
-  write_targets:
-    drafts: Drafts
-    trash: Trash
-  tools:
-    - get_workspace_info
-    - list_folders
-    - digest
-    - get_thread
-    - get_message
-    - search_mail
-    - draft_reply
-    - save_draft
-    - update_draft
-```
-
-Write folder names the way Bridge does. `--check` lists them exactly as they must be written, which
-matters for names containing `&` or accented letters:
-
-| In Proton Mail | In this file |
-|---|---|
-| A folder called Clients | `Folders/Clients` |
-| A folder inside it called Acme | `Folders/Clients/Acme` |
-| A label called Important | `Labels/Important` |
-| Your inbox | `INBOX` |
-
-Including a folder does not include the folders inside it, so list each one you want. Capital letters
-matter.
-
-To let the AI read but not draft, change `read-write` to `readonly` and remove the last three tools.
-
-Then save the Bridge password and check the result:
-
-```bash
-protonbound --set-password --workspace ~/.protonbound/my-mail.yaml
-protonbound --check --workspace ~/.protonbound/my-mail.yaml
-```
-
-## Using pip instead of uv
-
-This needs Python 3.11.5 or newer.
-
-**Windows (PowerShell)**
-
-```powershell
-git clone https://github.com/dazzle-blip/code-protonbound.git
-cd code-protonbound
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .
-```
-
-**macOS and Linux**
-
-```bash
-git clone https://github.com/dazzle-blip/code-protonbound.git
-cd code-protonbound
-python3 -m venv .venv
-.venv/bin/python -m pip install -e .
-```
-
-Where this guide says `protonbound`, use `.\.venv\Scripts\protonbound.exe` on Windows or
-`.venv/bin/protonbound` elsewhere, from that folder. To update, run `git pull` and the `pip install`
-command again.
-
-On Windows, the `python` shortcut that opens the Microsoft Store is not a real Python. Install it from
-[python.org](https://www.python.org/downloads/).
+If you removed the sending code, an update can bring it back. Run `--check` to see.

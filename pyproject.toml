@@ -1,7 +1,7 @@
 [project]
 name = "protonbound"
-version = "0.2.0"
-description = "Deny-by-default, draft-first MCP server for Proton Mail via Proton Bridge. Cannot send by default."
+version = "0.3.0"
+description = "Deny-by-default Proton Mail MCP server: read-only or draft-only, with removable sending code."
 readme = "README.md"
 # 3.11.5 is the oldest Python that patched releases of soupsieve (via markdownify) support.
 requires-python = ">=3.11.5"

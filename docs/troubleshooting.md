@@ -20,7 +20,9 @@ If it ends with "Ready to use", ProtonBound works. See
 | `actively refused` or `Connection refused` | Bridge is not running, or uses another port | Start Bridge. Compare its IMAP port with `imap_port` (normally 1143) |
 | `no such user` | The username or password is not the one Bridge expects | Copy both again from Bridge. Use Bridge's password, **not** your Proton one |
 | `certificate does not match the pinned` | Something other than the Bridge you recorded answered, or its certificate changed | If you have just reinstalled or reset Bridge, [record it again](configuration.md#pin-bridges-certificate). If not, find out why first |
-| `is on another computer, so its certificate must be pinned` | Bridge's address is not on this computer | [Record its certificate](configuration.md#pin-bridges-certificate), or set the address back to `127.0.0.1` |
+| `its certificate is not pinned in the workspace file` | The workspace file has no `bridge_cert_sha256` line | [Record Bridge's certificate](configuration.md#pin-bridges-certificate), then restart your AI application |
+| `audit log could not be written` | The [audit log](configuration.md#audit-log) is failing, for example because the disk is full | Run `--check`, which tests it. To carry on without one, set `audit_log: false` |
+| `not a file in one of this workspace's local_attachment_folders` | The file is missing, or outside the folders you allowed | Move it into one of them, or add its folder |
 | `No module named protonbound` or `protonbound` is not recognised | It is not installed, or the terminal cannot find it | Run `uv tool update-shell`, open a new terminal, then [reinstall](../GETTING_STARTED.md#2-install) if needed |
 
 ## The workspace file will not load
@@ -38,9 +40,10 @@ The message names the setting:
 
 ## The list is empty
 
-ProtonBound connected, but none of your `sources` exist in Bridge. `--check` lists the real names and
+ProtonBound connected, but none of your `sources` exist in Bridge, or no email passes your limits. `--check` lists the real names and
 suggests the closest match. Check that:
 
+- any [dates](configuration.md#dates) you set include the mail you expect
 - folders start with `Folders/` and labels with `Labels/`
 - a folder inside another includes both names: `Folders/Clients/Acme`
 - capital letters and spaces match exactly

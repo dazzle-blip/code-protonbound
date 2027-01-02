@@ -23,11 +23,10 @@ account:
   # draft new mail *as* an alias. (Replies prefer whichever alias the original was addressed
   # to — see scope.addresses below — regardless of this value.)
   from_address: you@example.com
-  # Optional TLS cert pinning for the Bridge loopback (reading and sending). Capture the
+  # REQUIRED: Bridge's TLS certificate fingerprint (reading and sending). Capture the
   # value with `protonbound --show-cert --workspace <this file>`,
-  # then paste it here; the server will refuse to connect (before sending credentials) if
-  # Bridge ever presents a different cert. Strongly recommended whenever allow_smtp is true,
-  # and required if imap_host or smtp_host is another computer.
+  # then paste it here and remove the "#". The server refuses to connect (before sending
+  # credentials) without it, or if Bridge ever presents a different cert.
   # bridge_cert_sha256: "<64-hex-sha256>"
 
 # What the agent may do and see. Everything below is enforced in code, not by prompting.
@@ -50,13 +49,19 @@ mail:
   scope:
     # Allowed source mailboxes (folders and/or labels), named exactly as Bridge reports them.
     # A subfolder does not include its parent — list each mailbox you want in scope. To use
-    # set_label, the label mailbox must itself appear here.
+    # set_label, the label mailbox must itself appear here, or under move_to.
     sources:
       - "Folders/Clients"
 
     # Curation gate, ANDed with sources. When true, only STARRED messages are visible.
     # (Star maps to the IMAP \Flagged flag in Bridge.)
     require_starred: false
+
+    # Optional limits on when mail arrived, ANDed with the rest. Use since and/or before, or
+    # max_age_days on its own. Goes by Bridge's arrival date, not the one the sender wrote.
+    # since: 2024-01-01      # on or after this date
+    # before: 2026-01-01     # before this date
+    # max_age_days: 90       # only the last 90 days
 
     # Optional address allow-list, ANDed with sources. Matches From/To/Cc OR the delivery
     # headers (Delivered-To / X-Original-To / Envelope-To), so mail BCC'd to an alias is
@@ -67,6 +72,11 @@ mail:
     # the workspace may only send AS one of these aliases, and account.from_address (above)
     # must be one of them — so a 'career' workspace can never send from a 'comedy' alias.
     addresses: []
+
+  # Folders and labels the AI can file mail into but never read, or take mail back out of.
+  # Only you can undo a move. Not Trash, Spam, Drafts or Sent. Default: none.
+  # move_to:
+  #   - "Folders/Receipts"
 
   # Named system mailboxes used as WRITE TARGETS only (never read scope). `drafts` is
   # required for read-write; `trash` is required for update_draft (replaced drafts go there)
@@ -81,8 +91,21 @@ mail:
   # Whether drafts may attach arbitrary LOCAL files by path. Off by default. Re-attaching a
   # file already on in-scope mail ({"from_message": ..., "index": N}) is always allowed; this
   # flag only governs reading the local filesystem ({"path": ...}), which is an extra surface:
-  # it covers ANY file your account can open. Best not combined with allow_smtp.
+  # it covers ANY file your account can open, unless you list folders below. Best not combined
+  # with allow_smtp.
   allow_local_attachments: false
+  # The only folders (and their subfolders) those files may come from. Ignored while the setting
+  # above is false. Full paths.
+  # local_attachment_folders:
+  #   - C:/Users/you/Documents/ToAttach
+
+  # Records every tool call, never what the mail says. `audit_log: false` turns it off. These
+  # are the defaults on Windows and Linux; on macOS, or Linux without the systemd journal, they
+  # are `system: false` and `local: true`.
+  # audit_log:
+  #   system: true                    # Windows Event Log or Linux journal
+  #   local: false                    # true, or a full path: this workspace's own files, 90 days
+  #   read_only_if_log_fails: false   # true: only reading works while the log can't be written
 
   # Per-attachment size ceiling, in megabytes (Proton's own message limit is ~25 MB total).
   max_attachment_mb: 25
@@ -122,8 +145,7 @@ mail:
   # "send" tier; send is an explicit capability toggle like allow_delete. When false, smtplib
   # is never imported and the send_draft tool is never registered, so the agent is
   # structurally blind to any send capability. Set true ONLY where human-supervised sending is
-  # intended; pin bridge_cert_sha256 above when you do, since send transmits your Bridge
-  # credentials over the loopback.
+  # intended.
   allow_smtp: false
 
   # Optional: who send_draft may deliver to. Every To/Cc/Bcc address must match, or nothing is

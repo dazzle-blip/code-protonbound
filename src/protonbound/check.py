@@ -15,7 +15,8 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-from .config import Workspace, load_workspace, unpinned_remote_error
+from .audit import Auditor
+from .config import Workspace, is_this_computer, load_workspace
 from .mail import MailError, ProtonMailClient
 from .server import _password_provider, _smtp_module_available
 
@@ -93,6 +94,7 @@ def run_check(path: str | Path) -> int:
     else:
         report.ok(f"Workspace file: {workspace.path}")
         _check_tools(workspace, report)
+        _check_audit(workspace, report)
         with time_limit():
             _check_bridge(workspace, report)
         _check_sending(workspace, report)
@@ -107,8 +109,27 @@ def _check_tools(workspace: Workspace, report: _Report) -> None:
         report.ok(f"Tools: {', '.join(mail.tools)}")
     else:
         report.warn("Tools: none listed, so the agent can do nothing. Add them under 'tools:'.")
-    if mail.allow_local_attachments:
-        report.warn("allow_local_attachments is on: the agent can attach any file you can open.")
+    if not mail.allow_local_attachments:
+        return
+    if not mail.local_attachment_folders:
+        report.warn("allow_local_attachments is on: the agent can attach any file you can open.\n"
+                    "         To limit it, list folders under 'local_attachment_folders:'.")
+    for folder in mail.local_attachment_folders or ():
+        if Path(folder).expanduser().is_dir():
+            report.ok(f"Files may be attached from: {folder}")
+        else:
+            report.fail(f"local_attachment_folders: {folder} does not exist.")
+
+
+def _check_audit(workspace: Workspace, report: _Report) -> None:
+    auditor = Auditor(workspace)
+    where = " and ".join(auditor.places)
+    if not auditor.enabled:
+        report.ok("Audit log: off")
+    elif auditor.record("(check)", "success"):
+        report.ok(f"Audit log: {where}")
+    else:
+        report.fail(f"Audit log: could not write to every place it should go ({where}).")
 
 
 def _check_bridge(workspace: Workspace, report: _Report) -> None:
@@ -125,18 +146,18 @@ def _check_bridge(workspace: Workspace, report: _Report) -> None:
     report.ok(f"Bridge: answering at {where}")
 
     pin = account.bridge_cert_sha256
-    if problem := unpinned_remote_error(account.imap_host, pin):
-        report.fail(f"Certificate: {problem}")
+    if not pin:
+        compare = "" if is_this_computer(account.imap_host) else (
+            "\n         It came over the network, so run --show-cert on the computer running Bridge "
+            "too\n         and compare the two.")
+        report.fail("Certificate: not pinned, so the password was not sent. Add under 'account:'\n"
+                    f'         bridge_cert_sha256: "{fingerprint}"{compare}')
         return
-    if pin and pin != fingerprint:
+    if pin != fingerprint:
         report.fail("Certificate: does not match the pinned one, so the password was not sent. "
                     "Unless Bridge was reinstalled or reset, find out what is answering first.")
         return
-    if pin:
-        report.ok("Certificate: matches the pinned one")
-    else:
-        report.warn("Certificate: not pinned. To refuse an impostor, add under 'account:'\n"
-                    f'         bridge_cert_sha256: "{fingerprint}"')
+    report.ok("Certificate: matches the pinned one")
 
     if not password:
         report.fail("Password: none saved for this username. Run: protonbound --set-password "
@@ -167,6 +188,11 @@ def _check_folders(workspace: Workspace, boxes: list[str], report: _Report) -> N
     for target in (targets.drafts, targets.trash):
         if target and target not in boxes:
             report.fail(f"{target}: this folder is set under 'write_targets' but is not in Bridge.")
+    for folder in workspace.mail.move_to:
+        if folder in boxes:
+            report.ok(f"Folder: {label(folder)} (mail can be moved in, never read)")
+        else:
+            report.fail(f"move_to: {folder} is not in Bridge.")
     print("\nFolders and labels in Bridge, as they must be written in the file:")
     for box in boxes:
         if box not in ("Folders", "Labels"):

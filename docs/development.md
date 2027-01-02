@@ -9,8 +9,34 @@ uv sync
 uv run pytest
 ```
 
-They use a stand-in for Bridge, so you do not need a Proton account. GitHub runs them on Windows, macOS
+Most use a stand-in for Bridge, so you do not need a Proton account. GitHub runs them on Windows, macOS
 and Linux, along with a check for known vulnerabilities in dependencies.
+
+[How ProtonBound is tested](testing.md) lists what the tests cover and what they don't.
+
+### Against a real mail server
+
+These start ProtonBound as an AI application does and connect it to [pymap](https://github.com/icgood/pymap),
+a small mail server holding invented mail in memory. Without pymap they are skipped.
+
+```bash
+uv run --with pymap==0.36.7 --with proxy-protocol==0.11.3 --with pysasl==1.2.0 pytest tests/test_mail_server.py
+```
+
+pymap is not Bridge, and these tests cannot cover sending.
+
+### Against your own Bridge
+
+This is optional, and never runs by itself. In Proton Mail, create two **empty** folders called
+`ProtonBound Test` and `ProtonBound Test Private`. Then give it any workspace file that connects to Bridge:
+
+```bash
+uv run python tests/mail_server/bridge_check.py ~/.protonbound/my-mail.yaml
+```
+
+It adds three invented emails and a draft, checks that ProtonBound can use the first folder but not the
+second, and moves what it added to Trash. It sends nothing, does not change your other mail, and stops if
+either folder is missing or not empty. Only the connection details are taken from your workspace file.
 
 Before proposing a change, also run the formatting checks:
 
@@ -59,6 +85,8 @@ It covers the reading tools only.
 | `visible.py` | Removes hidden text |
 | `compose.py` | Turns draft text into formatted mail |
 | `saving.py` | Checks and saves attachments |
+| `local_files.py` | Decides which files on this computer may be attached |
+| `audit.py` | Records tool calls |
 | `smtp.py` | Sending. The only file that can, and safe to delete |
 | `inspector.py` | `--inspect` |
 | `setup_wizard.py` | `--setup`. Offers only the restricted starting point |

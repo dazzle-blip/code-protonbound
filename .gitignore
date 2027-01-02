@@ -16,3 +16,6 @@ build/
 # Secrets
 *.secret
 secrets.*
+
+# Crash dumps from Git Bash tools
+*.stackdump

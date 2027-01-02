@@ -1,7 +1,8 @@
-"""A Bridge on another computer is refused unless its certificate is pinned.
+"""Bridge is never contacted unless its certificate is pinned, wherever it runs.
 
 STARTTLS alone doesn't prove who answered: Bridge's certificate is self-signed, so without a pin
-anyone on the network path could pose as Bridge and collect the password.
+anyone on the network path, or any program on this computer, could pose as Bridge and collect
+the password.
 """
 
 from __future__ import annotations
@@ -19,11 +20,7 @@ from protonbound.mail import MailError, ProtonMailClient
 
 CERT = b"bridge certificate"
 PIN = hashlib.sha256(CERT).hexdigest()
-LOCAL = ["127.0.0.1", "127.0.0.53", "::1", "localhost", "LOCALHOST"]
-REMOTE = [
-    "192.168.1.20", "10.0.0.5", "bridge.example.com", "host.docker.internal", "0.0.0.0", "::",
-    "", "localhost.example.com", "127.0.0.1.example.com", "127.1", "fe80::1",
-]
+HOSTS = ["127.0.0.1", "::1", "localhost", "192.168.1.20", "host.docker.internal", ""]
 
 
 class _Conn:
@@ -76,17 +73,10 @@ def _send(host, pin=None):
     )
 
 
-@pytest.mark.parametrize("host", LOCAL)
+@pytest.mark.parametrize("host", HOSTS)
 @pytest.mark.parametrize("connect", [_read, _send])
-def test_this_computer_needs_no_pin(connect, host, network):
-    connect(host)
-    assert "login" in network.log
-
-
-@pytest.mark.parametrize("host", REMOTE)
-@pytest.mark.parametrize("connect", [_read, _send])
-def test_another_computer_without_a_pin_is_never_contacted(connect, host, network):
-    with pytest.raises((MailError, smtp.SmtpError), match="bridge_cert_sha256"):
+def test_bridge_is_never_contacted_without_a_pin(connect, host, network):
+    with pytest.raises((MailError, smtp.SmtpError), match="--show-cert"):
         connect(host)
     assert network.log == []
 
@@ -95,21 +85,31 @@ def test_the_password_is_not_even_looked_up():
     def provider():
         raise AssertionError("password was read")
 
-    with pytest.raises(MailError, match="another computer"):
-        _read("192.168.1.20", password=provider)
+    with pytest.raises(MailError, match="--show-cert"):
+        _read("127.0.0.1", password=provider)
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "192.168.1.20"])
 @pytest.mark.parametrize("connect", [_read, _send])
-def test_another_computer_with_the_right_pin_is_allowed(connect, network):
-    connect("192.168.1.20", PIN)
+def test_the_right_pin_is_allowed(connect, host, network):
+    connect(host, PIN)
     assert "login" in network.log
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "192.168.1.20"])
 @pytest.mark.parametrize("connect", [_read, _send])
-def test_another_computer_with_the_wrong_pin_never_gets_the_password(connect, network):
+def test_the_wrong_pin_never_gets_the_password(connect, host, network):
     with pytest.raises((MailError, smtp.SmtpError), match="does not match"):
-        connect("192.168.1.20", "00" * 32)
+        connect(host, "00" * 32)
     assert "login" not in network.log
+
+
+@pytest.mark.parametrize("connect", [_read, _send])
+def test_a_server_showing_no_certificate_never_gets_the_password(connect, network, monkeypatch):
+    monkeypatch.setattr(network, "getpeercert", lambda self, binary_form=False: None)
+    with pytest.raises((MailError, smtp.SmtpError), match="no TLS certificate"):
+        connect("127.0.0.1", PIN)
+    assert "starttls" in network.log and "login" not in network.log
 
 
 # -- the command line ------------------------------------------------------------------
@@ -142,24 +142,22 @@ def started(monkeypatch):
 
 
 @pytest.mark.parametrize("settings", [
-    {"imap": "192.168.1.20"},
-    {"smtp_host": "192.168.1.20", "allow_smtp": True},
-])
-def test_server_does_not_start_with_an_unpinned_remote_bridge(tmp_path, started, capsys, settings):
-    assert cli.main(_workspace(tmp_path, **settings)) == 2
-    assert not started
-    message = capsys.readouterr().err
-    assert "192.168.1.20" in message and "--show-cert" in message
-
-
-@pytest.mark.parametrize("settings", [
     {},
-    {"imap": "192.168.1.20", "smtp_host": "192.168.1.20", "allow_smtp": True, "pin": PIN},
-    {"smtp_host": "192.168.1.20"},  # never used when sending is off
+    {"imap": "192.168.1.20"},
+    {"allow_smtp": True},
 ])
-def test_server_starts_otherwise(tmp_path, started, settings):
+def test_server_without_a_pin_starts_and_says_how_to_fix_it(tmp_path, started, capsys, settings):
+    # Exiting would show up in most AI applications only as a server that failed to connect.
     assert cli.main(_workspace(tmp_path, **settings)) == 0
     assert started
+    captured = capsys.readouterr()
+    assert "--show-cert" in captured.err and "bridge_cert_sha256" in captured.err
+    assert captured.out == ""  # stdout carries the MCP protocol
+
+
+def test_server_with_a_pin_starts_quietly(tmp_path, started, capsys):
+    assert cli.main(_workspace(tmp_path, pin=PIN, allow_smtp=True)) == 0
+    assert started and capsys.readouterr().err == ""
 
 
 def test_show_cert_works_before_pinning_and_says_to_check_it(tmp_path, capsys, network):

@@ -10,7 +10,9 @@ in scope only if all of the following hold:
 1. it lives in an allowed *source* mailbox (``scope.sources``);
 2. if ``scope.require_starred`` is set, it is starred (IMAP ``\\Flagged``);
 3. if ``scope.addresses`` is non-empty, one of those addresses appears in the message's
-   From/To/Cc **or** its delivery headers (Delivered-To / X-Original-To / Envelope-To).
+   From/To/Cc **or** its delivery headers (Delivered-To / X-Original-To / Envelope-To);
+4. if ``scope`` limits dates, it arrived within them, going by the server's date for it and
+   never the ``Date`` header, which the sender writes.
 
 Step 3's delivery-header check is what makes BCC work: a BCC'd message has no ``Bcc``
 header and shows ``To: Undisclosed Recipients``, but Proton records the receiving alias
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from datetime import UTC, date, datetime, time, timedelta
 
 from .config import MailConfig, ScopeConfig
 
@@ -83,17 +86,38 @@ def address_allowed(message_addresses: Iterable[str], scope: ScopeConfig) -> boo
     return bool(allowed & present)
 
 
+def _midnight(day: date) -> datetime:
+    return datetime.combine(day, time.min).astimezone()  # as the user's computer sees it
+
+
+def received_allowed(received: datetime | None, scope: ScopeConfig) -> bool:
+    """Whether mail that arrived at ``received`` is within the date limits, if there are any."""
+
+    if not scope.limits_dates:
+        return True
+    if received is None:
+        return False
+    if scope.max_age_days and received < datetime.now(UTC) - timedelta(days=scope.max_age_days):
+        return False
+    if scope.since and received < _midnight(scope.since):
+        return False
+    return not (scope.before and received >= _midnight(scope.before))
+
+
 def message_in_scope(
     mailbox: str,
     message_addresses: Iterable[str],
     is_starred: bool,
     scope: ScopeConfig,
+    received: datetime | None = None,
 ) -> bool:
     """The AND combiner applied to every fetched message."""
 
     if not is_source_allowed(mailbox, scope):
         return False
     if scope.require_starred and not is_starred:
+        return False
+    if not received_allowed(received, scope):
         return False
     return address_allowed(message_addresses, scope)
 
@@ -106,6 +130,13 @@ def assert_source_in_scope(mailbox: str, scope: ScopeConfig) -> None:
             f"Mailbox {mailbox!r} is not in this workspace's scope. "
             f"Allowed sources: {sorted(scope.sources)}"
         )
+
+
+def assert_destination_allowed(mailbox: str, mail: MailConfig) -> None:
+    """Guard for putting mail into a folder or label: a source, or one that only takes mail in."""
+
+    if mailbox not in mail.move_to:
+        assert_source_in_scope(mailbox, mail.scope)
 
 
 def sendable_from_addresses(scope: ScopeConfig, default_from: str) -> set[str]:
